@@ -95,27 +95,13 @@ export async function search(query) {
   const out = [];
   const seen = new Set();
 
-  // En la página de búsqueda, extraer del JSON embebido de Next.js
-  // El JSON tiene objetos Dorama y MovieMin con href="/doramas/<slug>" o "/peliculas/<slug>"
   for (const prefix of ["doramas", "peliculas"]) {
-    const items = parseDoramaObjects(html, prefix);
-    for (const item of items) {
+    for (const chunk of splitByLinks(html, prefix)) {
+      const item = parseItemChunk(chunk, prefix);
+      if (!item) continue;
       if (seen.has(item.id)) continue;
       seen.add(item.id);
       out.push(item);
-    }
-  }
-
-  // Fallback: si no hay JSON, intentar con HTML directo (chunks por enlace)
-  if (out.length === 0) {
-    for (const prefix of ["doramas", "peliculas"]) {
-      for (const chunk of splitByLinks(html, prefix)) {
-        const item = parseItemChunk(chunk, prefix);
-        if (!item) continue;
-        if (seen.has(item.id)) continue;
-        seen.add(item.id);
-        out.push(item);
-      }
     }
   }
 
@@ -130,31 +116,17 @@ export async function home() {
     const out = [];
     const seen = new Set();
 
-    // Primero intentar del JSON embebido de Next.js (más fiable)
     for (const [prefix, title] of [["doramas", "Ultimos doramas"], ["peliculas", "Ultimas peliculas"]]) {
-      const items = parseDoramaObjects(html, prefix).slice(0, 20);
-      const filtered = items.filter((i) => {
-        if (seen.has(i.id)) return false;
-        seen.add(i.id);
-        return true;
-      });
-      if (filtered.length) out.push({ id: prefix, title, ref: prefix, items: filtered });
-    }
-
-    // Fallback: HTML directo
-    if (out.length === 0) {
-      for (const [prefix, title] of [["doramas", "Ultimos doramas"], ["peliculas", "Ultimas peliculas"]]) {
-        const items = [];
-        for (const chunk of splitByLinks(html, prefix)) {
-          const item = parseItemChunk(chunk, prefix);
-          if (!item) continue;
-          if (seen.has(item.id)) continue;
-          seen.add(item.id);
-          items.push(item);
-          if (items.length >= 20) break;
-        }
-        if (items.length) out.push({ id: prefix, title, ref: prefix, items });
+      const items = [];
+      for (const chunk of splitByLinks(html, prefix)) {
+        const item = parseItemChunk(chunk, prefix);
+        if (!item) continue;
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
+        if (items.length >= 20) break;
       }
+      if (items.length) out.push({ id: prefix, title, ref: prefix, items });
     }
 
     return out;
@@ -335,17 +307,17 @@ function parseItemChunk(chunk, prefix) {
   const slug = slugM[1];
 
   let poster = undefined;
-  const tmdbM = /image\.tmdb\.org%2Ft%2Fp%2Fw342%2F([^%&"]+\.jpg)/.exec(chunk);
+  const tmdbM = /src="https:\/\/image\.tmdb\.org\/t\/p\/w342\/([^"]+)"/.exec(chunk);
   if (tmdbM) {
     poster = "https://image.tmdb.org/t/p/w342" + tmdbM[1];
   }
 
   let title = slug.replace(/-/g, " ");
-  const altM = /alt="([^"]+)"/.exec(chunk);
-  if (altM) title = altM[1];
+  const ariaM = /aria-label="Ver ([^"]+)"/.exec(chunk);
+  if (ariaM) title = ariaM[1];
   else {
-    const pM = /<p[^>]*>([^<]+)<\/p>/.exec(chunk);
-    if (pM) title = pM[1];
+    const altM = /alt="([^"]+)"/.exec(chunk);
+    if (altM) title = altM[1];
   }
 
   return { id: slug, ref: slug, title, kind: prefix === "peliculas" ? "movie" : "series", poster };
