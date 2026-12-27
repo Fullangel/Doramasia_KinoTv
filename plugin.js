@@ -31,37 +31,45 @@ async function getHtml(url) {
   return r.text();
 }
 
-// Extrae un valor JSON anidado que sigue a una clave dada en el HTML (Next.js RSC payload).
-function extractJsonAfter(html, key) {
-  const search = '"' + key + '":[';
-  let idx = html.indexOf(search);
-  if (idx === -1) return null;
-  idx = html.indexOf("[", idx);
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = idx; i < html.length; i++) {
-    const ch = html[i];
-    if (inStr) {
-      if (esc) { esc = false; }
-      else if (ch === "\\") esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') { inStr = true; continue; }
-    if (ch === "[") { depth++; }
-    else if (ch === "]") { depth--; if (depth === 0) return html.slice(idx, i + 1); }
+// Divide el HTML en chunks pequeños, uno por cada enlace /doramas/<slug> o /peliculas/<slug>.
+// Cada chunk empieza en el <a> del enlace y termina justo antes del siguiente enlace del mismo tipo.
+// Esto evita aplicar regex con [\s\S]*? sobre el HTML entero (causa backtracking y timeout).
+function splitByLinks(html, prefix) {
+  const marker = `href="/${prefix}/`;
+  const chunks = [];
+  let pos = 0;
+  while (true) {
+    const idx = html.indexOf(marker, pos);
+    if (idx === -1) break;
+    const next = html.indexOf(marker, idx + marker.length);
+    const chunk = next === -1 ? html.slice(idx) : html.slice(idx, next);
+    chunks.push(chunk);
+    pos = next;
   }
-  return null;
+  return chunks;
 }
 
-// Decodifica el JWT de embedshortener.co y devuelve la URL real del servidor de video.
-function decodeVideoLink(jwt) {
-  const parts = jwt.split(".");
-  if (parts.length < 2) throw new Error("JWT invalido");
-  const payload = JSON.parse(b64dec(parts[1]));
-  if (!payload.link) throw new Error("JWT sin link");
-  return b64dec(payload.link);
+// Extrae slug, poster y titulo de un chunk individual (ya limitado).
+function parseItemChunk(chunk, prefix) {
+  const slugM = new RegExp(`href="/${prefix}/([a-z0-9-]+)"`).exec(chunk);
+  if (!slugM) return null;
+  const slug = slugM[1];
+
+  let poster = undefined;
+  const tmdbM = /image\.tmdb\.org%2Ft%2Fp%2Fw342%2F([^%&"]+\.jpg)/.exec(chunk);
+  if (tmdbM) {
+    poster = "https://image.tmdb.org/t/p/w342" + tmdbM[1];
+  }
+
+  let title = slug.replace(/-/g, " ");
+  const altM = /alt="([^"]+)"/.exec(chunk);
+  if (altM) title = altM[1];
+  else {
+    const pM = /<p[^>]*>([^<]+)<\/p>/.exec(chunk);
+    if (pM) title = pM[1];
+  }
+
+  return { id: slug, ref: slug, title, kind: prefix === "peliculas" ? "movie" : "series", poster };
 }
 
 // ---------- search ----------
@@ -70,36 +78,17 @@ export async function search(query) {
   if (!q) return [];
   const html = await getHtml(`${BASE}/buscar?q=${encodeURIComponent(q)}`);
   const out = [];
-
-  // Patrón: <a href="/doramas/<slug>"> ... <img ... src="/_next/image?url=...image.tmdb.org...<poster>.jpg" ... alt="<título>"> ... <p><título></p>
-  // Usamos [\s\S] porque el HTML está en líneas enormes
-  const re = /<a[^>]*href="\/(?:doramas|peliculas)\/([a-z0-9-]+)"[^>]*>[\s\S]*?<img[^>]*data-nimg="1"[\s\S]*?src(?:et)?="([^"]*image\.tmdb\.org[^"]*)"[\s\S]*?>[\s\S]*?<p[^>]*>([^<]+)<\/p>/g;
-  let m;
   const seen = new Set();
-  while ((m = re.exec(html)) !== null) {
-    const slug = m[1];
-    if (seen.has(slug)) continue;
-    seen.add(slug);
 
-    // Decodificar la URL de la imagen (está URL-encoded en el src de Next.js)
-    let poster = undefined;
-    const imgSrc = m[2];
-    const tmdbMatch = /image\.tmdb\.org%2Ft%2Fp%2Fw342%2F([^%&"]+\.jpg)/.exec(imgSrc);
-    if (tmdbMatch) {
-      poster = "https://image.tmdb.org/t/p/w342" + tmdbMatch[1];
+  for (const prefix of ["doramas", "peliculas"]) {
+    const chunks = splitByLinks(html, prefix);
+    for (const chunk of chunks) {
+      const item = parseItemChunk(chunk, prefix);
+      if (!item) continue;
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
     }
-
-    const title = m[3] || slug.replace(/-/g, " ");
-    const kind = m[0].includes("/peliculas/") ? "movie" : "series";
-
-    out.push({
-      id: slug,
-      ref: slug,
-      title,
-      kind,
-      poster,
-      overview: undefined,
-    });
   }
   return out;
 }
@@ -108,39 +97,21 @@ export async function search(query) {
 export async function home() {
   const html = await getHtml(BASE);
   const out = [];
+  const seen = new Set();
 
-  const addRow = (prefix, title, limit) => {
-    const re = new RegExp(`href="/${prefix}/([a-z0-9-]+)"`, "g");
+  for (const [prefix, title] of [["doramas", "Ultimos doramas"], ["peliculas", "Ultimas peliculas"]]) {
+    const chunks = splitByLinks(html, prefix);
     const items = [];
-    const seen = new Set();
-    let m;
-    // Patrón para extraer poster junto con cada resultado en la portada
-    const itemRe = new RegExp(`href="/${prefix}/([a-z0-9-]+)"[\\s\\S]*?<img[^>]*data-nimg="1"[\\s\\S]*?src(?:et)?="([^"]*image\\.tmdb\\.org[^"]*)"[\\s\\S]*?>[\\s\\S]*?<p[^>]*>([^<]+)<\\/p>`, "g");
-    let im;
-    while ((im = itemRe.exec(html)) !== null && items.length < limit) {
-      const slug = im[1];
-      if (seen.has(slug)) continue;
-      seen.add(slug);
-
-      let poster = undefined;
-      const tmdbMatch = /image\.tmdb\.org%2Ft%2Fp%2Fw342%2F([^%&"]+\.jpg)/.exec(im[2]);
-      if (tmdbMatch) {
-        poster = "https://image.tmdb.org/t/p/w342" + tmdbMatch[1];
-      }
-
-      items.push({
-        id: slug,
-        ref: slug,
-        title: im[3] || slug.replace(/-/g, " "),
-        kind: prefix === "peliculas" ? "movie" : "series",
-        poster,
-      });
+    for (const chunk of chunks) {
+      const item = parseItemChunk(chunk, prefix);
+      if (!item) continue;
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      items.push(item);
+      if (items.length >= 20) break;
     }
     if (items.length) out.push({ id: prefix, title, ref: prefix, items });
-  };
-
-  addRow("doramas", "Ultimos doramas", 20);
-  addRow("peliculas", "Ultimas peliculas", 20);
+  }
 
   return out;
 }
@@ -153,32 +124,21 @@ export async function browse(ref, cursor) {
 
   const html = await getHtml(BASE);
   const prefix = ref;
-  const isMovie = prefix === "peliculas";
-  const itemRe = new RegExp(`href="/${prefix}/([a-z0-9-]+)"[\\s\\S]*?<img[^>]*data-nimg="1"[\\s\\S]*?src(?:et)?="([^"]*image\\.tmdb\\.org[^"]*)"[\\s\\S]*?>[\\s\\S]*?<p[^>]*>([^<]+)<\\/p>`, "g");
+  const chunks = splitByLinks(html, prefix);
   const items = [];
   const seen = new Set();
-  let m;
   let skip = (page - 1) * 20;
-  while ((m = itemRe.exec(html)) !== null) {
-    if (seen.has(m[1])) continue;
-    seen.add(m[1]);
+
+  for (const chunk of chunks) {
+    const item = parseItemChunk(chunk, prefix);
+    if (!item) continue;
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
     if (skip > 0) { skip--; continue; }
     if (items.length >= 20) break;
-
-    let poster = undefined;
-    const tmdbMatch = /image\.tmdb\.org%2Ft%2Fp%2Fw342%2F([^%&"]+\.jpg)/.exec(m[2]);
-    if (tmdbMatch) {
-      poster = "https://image.tmdb.org/t/p/w342" + tmdbMatch[1];
-    }
-
-    items.push({
-      id: m[1],
-      ref: m[1],
-      title: m[3] || m[1].replace(/-/g, " "),
-      kind: isMovie ? "movie" : "series",
-      poster,
-    });
+    items.push(item);
   }
+
   return { items, next: items.length === 20 ? String(page + 1) : undefined };
 }
 
@@ -208,27 +168,22 @@ export async function episodes(ref) {
     const m2 = /-(\d+)x(\d+)$/.exec(capSlug);
     const season = m2 ? Number(m2[1]) : 1;
     const number = m2 ? Number(m2[2]) : 1;
-    eps.push({
-      season,
-      number,
-      ref: capSlug,
-      title: `Capitulo ${number}`,
-    });
+    eps.push({ season, number, ref: capSlug, title: `Capitulo ${number}` });
   }
   eps.sort((a, b) => a.season - b.season || a.number - b.number);
 
-  return {
-    series: { title, poster, id: ref },
-    episodes: eps,
-  };
+  return { series: { title, poster, id: ref }, episodes: eps };
 }
 
 // ---------- resolve ----------
 export async function resolve(ref) {
   const html = await getHtml(`${BASE}/capitulos/${ref}`);
 
+  // Extraer initialLinks del payload Next.js
+  const jsonStart = html.indexOf('"initialLinks":[');
+  if (jsonStart === -1) throw new Error("No se encontraron enlaces de video en el episodio");
   const json = extractJsonAfter(html, "initialLinks");
-  if (!json) throw new Error("No se encontraron enlaces de video en el episodio");
+  if (!json) throw new Error("No se pudieron parsear los enlaces de video");
 
   let links;
   try {
@@ -255,30 +210,25 @@ export async function resolve(ref) {
 
   const embedUrl = decodeVideoLink(jwt);
 
-  // Seguir la cadena: fetch a la URL de embebido y buscar video directo
+  // Seguir la cadena y buscar video directo
   let videoUrl = undefined;
   try {
     const r = await kino.fetch(embedUrl, { redirect: "follow" });
     if (r.ok) {
       const embedHtml = await r.text();
 
-      // Buscar patrones de video directo en el HTML del embebido
-      // 1) var source='...'
       const sourceMatch = /var\s+source\s*=\s*'([^']+\.(?:mp4|m3u8|webm))'/i.exec(embedHtml);
       if (sourceMatch) {
         videoUrl = sourceMatch[1];
       }
-      // 2) URL directa .mp4 o .m3u8 en el HTML
       if (!videoUrl) {
         const directMatch = /https?:\/\/[^"'\s<>]+\.(?:mp4|m3u8|webm)(?:\?[^"'\s<>]*)?/i.exec(embedHtml);
         if (directMatch) videoUrl = directMatch[0];
       }
-      // 3) Para VOE: buscar en og:title el ID del video
       if (!videoUrl) {
         const ogTitle = /<meta[^>]*property="og:title"[^>]*content="([^"]+)"[^>]*>/i.exec(embedHtml);
         if (ogTitle) {
-          const titleContent = ogTitle[1];
-          const idMatch = /([a-f0-9]{16,})/.exec(titleContent);
+          const idMatch = /([a-f0-9]{16,})/.exec(ogTitle[1]);
           if (idMatch) {
             const host = new URL(embedUrl).host;
             videoUrl = `https://${host}/jwplayer/8.49.5/${idMatch[1]}.mp4`;
@@ -287,20 +237,45 @@ export async function resolve(ref) {
       }
     }
   } catch {
-    // Si falla el fetch, intentar con la URL directa del JWT
+    // ignorar, usar fallback
   }
 
-  if (!videoUrl) {
-    // Fallback: usar la URL de embebido (Kino probablemente no pueda reproducirla, pero al menos se intenta)
-    videoUrl = embedUrl;
-  }
+  if (!videoUrl) videoUrl = embedUrl;
 
   const mime = /\.(webm)$/i.test(videoUrl) ? "video/webm" : /\.(m3u8)$/i.test(videoUrl) ? "application/vnd.apple.mpegurl" : "video/mp4";
 
-  return {
-    url: videoUrl,
-    mime,
-    subtitles: [],
-    durationMs: undefined,
-  };
+  return { url: videoUrl, mime, subtitles: [], durationMs: undefined };
+}
+
+// Decodifica el JWT de embedshortener.co y devuelve la URL real del servidor de video.
+function decodeVideoLink(jwt) {
+  const parts = jwt.split(".");
+  if (parts.length < 2) throw new Error("JWT invalido");
+  const payload = JSON.parse(b64dec(parts[1]));
+  if (!payload.link) throw new Error("JWT sin link");
+  return b64dec(payload.link);
+}
+
+// Extrae un array JSON que sigue a una clave en el HTML (contando corchetes).
+function extractJsonAfter(html, key) {
+  const search = '"' + key + '":[';
+  let idx = html.indexOf(search);
+  if (idx === -1) return null;
+  idx = html.indexOf("[", idx);
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = idx; i < html.length; i++) {
+    const ch = html[i];
+    if (inStr) {
+      if (esc) { esc = false; }
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === "[") { depth++; }
+    else if (ch === "]") { depth--; if (depth === 0) return html.slice(idx, i + 1); }
+  }
+  return null;
 }

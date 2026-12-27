@@ -1,7 +1,7 @@
 {
   "id": "doramasia",
   "name": "Doramasia",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "apiVersion": 37,
   "entry": "plugin.js",
   "description": "Doramas, peliculas y variedades de doramasia.com",
@@ -13,7 +13,11 @@
     "*.embedshortener.co",
     "image.tmdb.org",
     "upload.wikimedia.org",
-    "i.postimg.cc"
+    "i.postimg.cc",
+    "brittanytotalunder.com",
+    "voe.sx",
+    "ghbrisk.com",
+    "primeload.co"
   ],
   "capabilities": [
     "search",
