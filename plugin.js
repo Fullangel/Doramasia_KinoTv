@@ -98,7 +98,7 @@ function parseDoramaObjects(html, prefix) {
 }
 
 // ---------- search ----------
-const MAX_HTML = 4 * 1024 * 1024; // 4 MB de protección contra OOM
+const MAX_HTML = 512 * 1024; // 512 KB: los items "ultimos" están al inicio del HTML
 
 export async function search(query) {
   const q = String(query.q || query.originalTitle || "").trim();
