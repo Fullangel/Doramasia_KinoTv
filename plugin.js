@@ -26,9 +26,28 @@ function log(...args) {
 }
 
 async function getHtml(url) {
-  const r = await kino.fetch(url);
+  let r;
+  try {
+    r = await Promise.race([
+      kino.fetch(url, { maxBytes: 1024 * 1024 }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout al leer doramasia")), 15000)),
+    ]);
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    throw new Error("doramasia no respondio: " + msg);
+  }
   if (!r.ok) throw new Error("doramasia respondio " + r.status);
-  return r.text();
+  let text;
+  try {
+    text = await Promise.race([
+      r.text(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout al leer el body")), 5000)),
+    ]);
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    throw new Error("doramasia no pudo leerse: " + msg);
+  }
+  return text;
 }
 
 // Extrae un array JSON que sigue a una clave en el HTML (contando corchetes).
