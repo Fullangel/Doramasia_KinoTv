@@ -85,10 +85,13 @@ function parseDoramaObjects(html, prefix) {
 }
 
 // ---------- search ----------
+const MAX_HTML = 4 * 1024 * 1024; // 4 MB de protección contra OOM
+
 export async function search(query) {
   const q = String(query.q || query.originalTitle || "").trim();
   if (!q) return [];
-  const html = await getHtml(`${BASE}/buscar?q=${encodeURIComponent(q)}`);
+  let html = await getHtml(`${BASE}/buscar?q=${encodeURIComponent(q)}`);
+  if (html.length > MAX_HTML) html = html.slice(0, MAX_HTML);
   const out = [];
   const seen = new Set();
 
@@ -106,8 +109,7 @@ export async function search(query) {
   // Fallback: si no hay JSON, intentar con HTML directo (chunks por enlace)
   if (out.length === 0) {
     for (const prefix of ["doramas", "peliculas"]) {
-      const chunks = splitByLinks(html, prefix);
-      for (const chunk of chunks) {
+      for (const chunk of splitByLinks(html, prefix)) {
         const item = parseItemChunk(chunk, prefix);
         if (!item) continue;
         if (seen.has(item.id)) continue;
@@ -123,7 +125,8 @@ export async function search(query) {
 // ---------- home ----------
 export async function home() {
   try {
-    const html = await getHtml(BASE);
+    let html = await getHtml(BASE);
+    if (html.length > MAX_HTML) html = html.slice(0, MAX_HTML);
     const out = [];
     const seen = new Set();
 
@@ -141,9 +144,8 @@ export async function home() {
     // Fallback: HTML directo
     if (out.length === 0) {
       for (const [prefix, title] of [["doramas", "Ultimos doramas"], ["peliculas", "Ultimas peliculas"]]) {
-        const chunks = splitByLinks(html, prefix);
         const items = [];
-        for (const chunk of chunks) {
+        for (const chunk of splitByLinks(html, prefix)) {
           const item = parseItemChunk(chunk, prefix);
           if (!item) continue;
           if (seen.has(item.id)) continue;
@@ -169,7 +171,8 @@ export async function browse(ref, cursor) {
   if (!Number.isInteger(page) || page < 1 || page > 100) throw kino.error("not_found", "pagina invalida");
 
   try {
-    const html = await getHtml(BASE);
+    let html = await getHtml(BASE);
+    if (html.length > MAX_HTML) html = html.slice(0, MAX_HTML);
     const prefix = ref;
     let items = parseDoramaObjects(html, prefix);
     const seen = new Set();
@@ -312,19 +315,17 @@ export async function resolve(ref) {
 }
 
 // Divide el HTML en chunks pequeños, uno por cada enlace /doramas/<slug> o /peliculas/<slug>.
-function splitByLinks(html, prefix) {
+// Generador: no acumula todos los chunks en memoria, los produce uno a uno.
+function* splitByLinks(html, prefix) {
   const marker = `href="/${prefix}/`;
-  const chunks = [];
   let pos = 0;
   while (true) {
     const idx = html.indexOf(marker, pos);
     if (idx === -1) break;
     const next = html.indexOf(marker, idx + marker.length);
-    const chunk = next === -1 ? html.slice(idx) : html.slice(idx, next);
-    chunks.push(chunk);
+    yield next === -1 ? html.slice(idx) : html.slice(idx, next);
     pos = next;
   }
-  return chunks;
 }
 
 // Extrae slug, poster y titulo de un chunk individual.
