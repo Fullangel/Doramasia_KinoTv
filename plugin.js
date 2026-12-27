@@ -28,7 +28,7 @@ function log(...args) {
 async function getHtml(url) {
   let r;
   try {
-    r = await kino.fetch(url, { maxBytes: 1024 * 1024 });
+    r = await kino.fetch(url);
   } catch (e) {
     const msg = e && e.message ? e.message : String(e);
     throw new Error("doramasia no respondio: " + msg);
