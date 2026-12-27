@@ -1,0 +1,33 @@
+{
+  "id": "doramasia",
+  "name": "Doramasia",
+  "version": "1.0.0",
+  "apiVersion": 37,
+  "entry": "plugin.js",
+  "description": "Doramas, peliculas y variedades de doramasia.com",
+  "author": "comunidad",
+  "homepage": "https://doramasia.com/",
+  "hosts": [
+    "doramasia.com",
+    "embedshortener.co",
+    "*.embedshortener.co",
+    "image.tmdb.org",
+    "upload.wikimedia.org",
+    "i.postimg.cc"
+  ],
+  "capabilities": [
+    "search",
+    "home",
+    "browse",
+    "episodes",
+    "resolve"
+  ],
+  "color": "#A855F7",
+  "theme": {
+    "accent": "#A855F7",
+    "onAccent": "#FFFFFF",
+    "background": "#0B0B0F",
+    "surface": "#16161E"
+  },
+  "settings": []
+}
