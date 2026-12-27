@@ -28,10 +28,7 @@ function log(...args) {
 async function getHtml(url) {
   let r;
   try {
-    r = await Promise.race([
-      kino.fetch(url, { maxBytes: 1024 * 1024 }),
-      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout al leer doramasia")), 15000)),
-    ]);
+    r = await kino.fetch(url, { maxBytes: 1024 * 1024 });
   } catch (e) {
     const msg = e && e.message ? e.message : String(e);
     throw new Error("doramasia no respondio: " + msg);
@@ -39,10 +36,7 @@ async function getHtml(url) {
   if (!r.ok) throw new Error("doramasia respondio " + r.status);
   let text;
   try {
-    text = await Promise.race([
-      r.text(),
-      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout al leer el body")), 5000)),
-    ]);
+    text = await r.text();
   } catch (e) {
     const msg = e && e.message ? e.message : String(e);
     throw new Error("doramasia no pudo leerse: " + msg);
