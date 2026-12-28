@@ -1,11 +1,11 @@
 {
   "id": "doramasia",
   "name": "Doramasia",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "apiVersion": 37,
   "entry": "plugin.js",
   "description": "Doramas, películas y variedades de Asia, tomados de doramasia.com, con portada propia, buscador y categorías por género. No pide cuenta. Plugin no oficial.",
-  "author": "comunidad",
+  "author": "Fullangel",
   "homepage": "https://doramasia.com/",
   "icon": "icon.png",
   "categories": ["series", "movies"],

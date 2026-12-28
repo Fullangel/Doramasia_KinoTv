@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Kino-0.9.96%20o%20superior-EC6D0C" alt="Kino 0.9.96 o superior">
 </p>
 
-> Plugin no oficial, hecho por la comunidad. No está afiliado a Doramasia ni a Kino.
+> Plugin no oficial, hecho por Fullangel. No está afiliado a Doramasia ni a Kino.
 
 ## Qué incluye
 
