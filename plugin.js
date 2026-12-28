@@ -362,45 +362,107 @@ const SKELETON = [
   { type: "Row", gap: 12, children: [1, 2, 3].map(() => ({ type: "Skeleton", shape: "card", flex: 1 })) },
 ];
 
+const FAILED = [
+  { type: "errorState", title: "Doramasia no respondió", text: "Revisa tu conexión y vuelve a intentarlo." },
+  { type: "ElevatedButton", icon: "refresh", labelText: "Reintentar", onPressed: "retry", alignSelf: "center", autofocus: true },
+];
+
+const railsOf = (tab, rows) => rows.map(({ id, title, ref, items }) => ({ type: "titleRail", key: `${tab}-${id}`, title, ref, items }));
+
 function pageNodes(tab, { stars, rows }) {
   const cards = stars.slice(0, MAX_STARS).map(starCard);
   return [
     ...(cards.length ? [{ type: "PageView", key: "destacados-" + tab, autoPlayMs: 7000, children: cards }] : []),
-    ...rows.map(({ id, title, ref, items }) => ({ type: "titleRail", key: `${tab}-${id}`, title, ref, items })),
+    ...railsOf(tab, rows),
   ];
 }
 
-export async function screen({ state }) {
-  const tab = tabOf(state.tab);
-  let children = SKELETON;
-  if (state.failed) {
-    children = [
-      { type: "errorState", title: "Doramasia no respondió", text: "Revisa tu conexión y vuelve a intentarlo." },
-      { type: "ElevatedButton", icon: "refresh", labelText: "Reintentar", onPressed: "retry", alignSelf: "center", autofocus: true },
+// Kino con modo inmersivo: sin barra, con el logo y las pestañas sobre la imagen de la portada.
+const STAGE_HEIGHT = { compact: 480, expanded: 400 };
+
+function coverPage(item) {
+  const { ref, kind, id, title } = item;
+  const facts = [...(item.badges || []), ...(item.genres || [])].slice(0, 4).join("  ·  ");
+  return {
+    type: "Stack", key: "portada-" + id, fill: true, height: STAGE_HEIGHT,
+    children: [
+      { type: "Image", url: item.backdrop?.replace("/w780/", "/w1280/") || item.poster, alt: title, fit: "cover", focus: "top", fill: true, height: STAGE_HEIGHT, fallback: { type: "Stack", color: "surface", children: [] } },
+      { type: "Image", url: SHADE_TOP, fit: "cover", fill: true, height: 160, positioned: { top: 0, left: 0, right: 0 } },
+      { type: "Image", url: SHADE_BOTTOM, fit: "cover", fill: true, height: 320, positioned: { bottom: 0, left: 0, right: 0 } },
+      {
+        type: "Column", gap: 8, padding: 16, positioned: { bottom: 0, left: 0, right: 0 },
+        children: [
+          { type: "Text", text: title, style: "h2", maxLines: 2 },
+          ...(facts ? [{ type: "Text", text: facts, style: "label", maxLines: 1 }] : []),
+          ...(item.overview ? [{ type: "Text", text: shorten(item.overview, 160), style: "p", maxLines: 3, maxWidth: 560 }] : []),
+          { type: "ElevatedButton", icon: "play", labelText: "Ver ahora", onPressed: { go: { title: { ref, kind, id, title } } } },
+        ],
+      },
+    ],
+  };
+}
+
+// El TabBar de Kino puede pintar su propio fondo; estas pestañas son solo texto.
+function tabLink({ id, label }, chosen) {
+  return {
+    type: "Column", key: "ir-" + id, gap: 4, padding: 8, onTap: { event: "tab", arg: id },
+    children: [
+      { type: "Text", text: label, style: "h5", opacity: id === chosen ? 1 : 0.75 },
+      { type: "Stack", height: 16, width: 24, children: id === chosen ? [{ type: "Divider", color: "primary", positioned: { top: 0, left: 0, right: 0 } }] : [] },
+    ],
+  };
+}
+
+function immersiveScreen(tab, page, failed, { device, insets }) {
+  const tv = device === "tv";
+  const top = (insets?.top || 0) + (tv ? 16 : 4);
+  const links = { type: "SingleChildScrollView", direction: "horizontal", children: [{ type: "Row", gap: 4, children: TABS.map((t) => tabLink(t, tab)) }] };
+  const search = { type: "IconButton", icon: "search", labelText: "Buscar en Doramasia", onPressed: { go: { search: { q: "" } } } };
+  // La esquina derecha queda libre: ahi dibuja Kino su boton de cerrar.
+  const header = tv
+    ? [{ type: "Row", gap: 16, crossAxisAlignment: "center", positioned: { top, left: 16, right: 72 }, children: [LOGO_IMAGE, { ...links, flex: 1 }, search] }]
+    : [
+      { type: "Row", crossAxisAlignment: "center", positioned: { top, left: 16, right: 56 }, children: [LOGO_IMAGE, { type: "Spacer", flex: 1 }, search] },
+      { ...links, positioned: { top: top + 48, left: 8, right: 0 } },
     ];
-  } else if (state.tab) {
-    // Kino pudo cerrar el motor con la pantalla abierta: entonces se carga otra vez.
-    children = pageNodes(tab, pages.get(tab)?.page || await loadPage(tab));
-  }
+  const stars = page?.stars.slice(0, MAX_STARS) || [];
+  let stage = { type: "SizedBox", height: 160, fill: true };
+  if (stars.length) stage = { type: "PageView", key: "destacados-" + tab, autoPlayMs: 7000, children: stars.map(coverPage) };
+  else if (!page && !failed) stage = { type: "Skeleton", shape: "block", height: STAGE_HEIGHT, fill: true };
+  const below = failed ? FAILED : page ? railsOf(tab, page.rows) : SKELETON.slice(1);
+  return {
+    type: "Scaffold", immersive: true,
+    body: {
+      type: "SingleChildScrollView", key: "cuerpo-" + tab,
+      children: [
+        { type: "Stack", fill: true, children: [stage, ...header] },
+        { type: "Column", fill: true, gap: 24, padding: { start: 16, end: 16, top: 16, bottom: 48 }, children: below },
+      ],
+    },
+  };
+}
+
+export async function screen({ state, caps, device, insets }) {
+  const tab = tabOf(state.tab);
+  // Kino pudo cerrar el motor con la pantalla abierta: entonces se carga otra vez.
+  const page = state.tab && !state.failed ? pages.get(tab)?.page || await loadPage(tab) : null;
+  if (caps?.includes("immersive")) return immersiveScreen(tab, page, state.failed, { device, insets });
   return {
     type: "Scaffold",
     appBar: {
       type: "AppBar", mergeWithKinoBar: true, dense: true, divider: false,
       leading: { type: "IconButton", icon: "arrow_back", labelText: "Atrás", onPressed: { go: { close: true } } },
-      title: {
-        type: "Image", url: LOGO, alt: "Doramasia", aspect: "2.41:1", fit: "contain", height: 40,
-        fallback: { type: "Text", text: "Doramasia", style: "h3" },
-      },
+      title: LOGO_IMAGE,
       actions: [{ type: "IconButton", icon: "search", labelText: "Buscar en Doramasia", onPressed: { go: { search: { q: "" } } } }],
       bottom: { type: "TabBar", key: "tabs", value: tab, onChanged: "tab", divider: false, tabs: TABS.map((t) => ({ value: t.id, label: t.label })) },
     },
-    body: { type: "SingleChildScrollView", key: "cuerpo-" + tab, padding: 16, gap: 24, children },
+    body: { type: "SingleChildScrollView", key: "cuerpo-" + tab, padding: 16, gap: 24, children: state.failed ? FAILED : page ? pageNodes(tab, page) : SKELETON },
   };
 }
 
-export async function screenEvent({ name, value, state }) {
+export async function screenEvent({ name, arg, value, state }) {
   if (!["open", "tab", "retry"].includes(name)) return null;
-  const tab = tabOf(name === "tab" ? value : state.tab);
+  const tab = tabOf(name === "tab" ? value || arg : state.tab);
   try {
     await loadPage(tab);
     return { state: { tab, failed: null } };
@@ -412,6 +474,13 @@ export async function screenEvent({ name, value, state }) {
 
 // Logo oficial de doramasia.com, reducido a 160 px de alto.
 const LOGO = "data:image/png;base64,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";
+const LOGO_IMAGE = {
+  type: "Image", url: LOGO, alt: "Doramasia", aspect: "2.41:1", fit: "contain", height: 40,
+  fallback: { type: "Text", text: "Doramasia", style: "h3" },
+};
+// Degradados: negro hacia abajo para leer la cabecera, y hacia el fondo de Kino (#0E0E0E) al pie de la portada.
+const SHADE_TOP = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAABACAYAAABFhNo8AAACC0lEQVR42u3DvQoIAACF0c9fRJIkSUlKSkkppZRSSillUMqgDMqgDAZlMBgMBoPBYDAYDAaLF/QcbufUqfqrqqqqqs7uj6qqqqo6u9+qqqqq6ux+qaqqqqqz+6mqqqqqzu6Hqqqqqjq776qqqqrq7L6pqqqqqrP7qqqqqqrO7ouqqqqqOrvPqqqqqursPqmqqqqqs/uoqqqqqs7ug6qqqqo6u/eqqqqq6uzeqaqqqqqze6uqqqqqzu6Nqqqqqjq716qqqqrq7F6pqqqqqrN7qaqqqqrO7oWqqqqqOrvnqqqqqursnqmqqqqqs3uqqqqqqs7uiaqqqqo6u8eqqqqq6uweqaqqqqqze6iqqqqqzu6Bqqqqqjq7+6qqqqrq7O6pqqqqqrO7q6qqqqrO7o6qqqqqOrvbqqqqqursbqmqqqqqs7upqqqqqs7uhqqqqqo6u+uqqqqq6uyuqaqqqqqzu6qqqqqqzu6Kqqqqqjq7y6qqqqrq7C6pqqqqqrO7qKqqqqrO7oKqqqqqOrvzqqqqqurszqmqqqqqszurqqqqqs7ujKqqqqo6u9Oqqqqq6uxOqaqqqqqzO6mqqqqqzu6Eqqqqqjq746qqqqrq7I6pqqqqqrM7qqqqqqrO7oiqqqqqOrvDqqqqqursDqmqqqqqszuoqqqqqs7ugKqqqqo6GwAAAAAAAAAAAPjv/AM0Jbo47/CycQAAAABJRU5ErkJggg==";
+const SHADE_BOTTOM = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAABACAYAAABFhNo8AAACbklEQVR42u3YkVaEAQCE0ZUg+SVIkiBJgiQJkiBZCZIkSJIgSYIkCVaSIEmClSRIgiQJkiRIkiBJgqDOvMacO+fceYhvNAzDCAAAAADolJsBAAAAADolAM4CAAAAAJ0SAM3MzMzMzMzMzKx0CYBzAAAAAECnBMB5AAAAAKBTAuACAAAAANApAXARAAAAAOiUALgEAAAAAHRKAFwGAAAAADolAK4AAAAAAJ0SAFcBAAAAgE4JgGsAAAAAQKcEwHUAAAAAoFMC4AYAAAAA0CkBcBMAAAAA6JQAuAUAAAAAdEoAHAMAAAAAnRIAtwEAAACATgmAOwAAAABApwTAXQAAAACgUwLgHgAAAADQKQFwHwAAAADolAB4AAAAAAB0SgA8BAAAAAA6JQAeAQAAAACdEgCPAQAAAIBOCYAnAAAAAECnBMBTAAAAAKBTAuAZAAAAANApAfAcAAAAAOiUADgBAAAAADolAF4AAAAAAJ0SAC8BAAAAgE4JgFcAAAAAQKcEwGsAAAAAoFMC4A0AAAAA0CkBcAoAAAAAdEoAvAUAAAAAOiUA3gEAAAAAnRIA7wEAAACATgmADwAAAABApwTARwAAAACgUwLgEwAAAADQKQHwGQAAAADolAD4AgAAAAB0SgB8BQAAAAA6JQC+AQAAAACdEgDfAQAAAIBOCYAfAAAAAECnBMBPAAAAAKBTAuAXAAAAANApAfAbAAAAAOiUAPgDAAAAAHRKAPwFAAAAADolAP4BAAAAAJ0EQAAAAAAQAAEAAAAAARAAAAAAEAABAAAAAAEQAAAAABAAAQAAAAABEAAAAAAEQAAAAACgyT/ZkWCZj69QswAAAABJRU5ErkJggg==";
 
 // ---------- categorias ----------
 export async function categories() {
