@@ -1,7 +1,7 @@
 {
   "id": "doramasia",
   "name": "Doramasia",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "apiVersion": 37,
   "entry": "plugin.js",
   "description": "Doramas, peliculas y variedades de doramasia.com",
