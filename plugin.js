@@ -130,9 +130,16 @@ export async function episodes(ref) {
 }
 
 // ---------- resolve ----------
-// primeload.co es el servidor cuya pagina sabe leer findVideo: se prueba primero.
-const PREFERRED_HOST = "primeload.co";
+// Servidores que sabemos reproducir, el mejor primero. primeload.co trae el video en su HTML; los
+// demas lo arman con sus scripts y hay que abrirlos en el navegador oculto. Fuera de la lista:
+// bysefujedu.com (captcha) y do7go.com (verificacion de Cloudflare), que Kino no puede pasar.
+const SERVERS = ["primeload.co", "voe.sx", "callistanise.com", "ghbrisk.com", "streamtape.com", "m1xdrop.bz"];
+const FETCH_HOST = "primeload.co";
 const SPANISH = ["13109", "38"];
+// La extension va en la ruta: los pixeles de estadisticas llevan la URL del video en su query.
+const VIDEO_REQUEST = "^[^?#]+(\\.m3u8|\\.mpd|\\.mp4|/master\\.txt)|/get_video\\?";
+// resolve tiene 75 s en total: caben tres capturas de 18 s.
+const MAX_CAPTURES = 3;
 
 function findVideo(html, embedUrl) {
   const source = /var\s+source\s*=\s*'([^']+\.(?:mp4|m3u8|webm)[^']*)'/i.exec(html);
@@ -141,37 +148,81 @@ function findVideo(html, embedUrl) {
   return direct ? decodeEntities(direct[0]) : null;
 }
 
+function mimeOf(url) {
+  const path = url.split(/[?#]/)[0];
+  if (/\.m3u8$|\/master\.txt$/i.test(path)) return "application/vnd.apple.mpegurl";
+  if (/\.mpd$/i.test(path)) return "application/dash+xml";
+  return /\.webm$/i.test(path) ? "video/webm" : "video/mp4";
+}
+
+// Stream de un servidor; lanza si no da video.
+async function resolveServer(url) {
+  if (new URL(url).host === FETCH_HOST) {
+    const r = await kino.fetch(url, { timeoutMs: 5000 });
+    const video = r.ok ? findVideo(await r.text(), r.url || url) : null;
+    if (!video) throw kino.error("unavailable", "sin video, estado " + r.status);
+    return { url: video, mime: mimeOf(video) };
+  }
+  const page = await kino.browser.capture(url, { match: VIDEO_REQUEST, timeoutMs: 18000 });
+  const [media] = page.media;
+  if (!media) throw kino.error("unavailable", "la pagina no pidio video");
+  // Sin los headers de la pagina (Referer, cookies) varios servidores responden 403.
+  return { url: media.url, mime: mimeOf(media.url), headers: media.headers };
+}
+
+// Cada carga de la pagina muestra primeload.co y solo dos servidores mas, al azar: se pide tres
+// veces a la vez y se juntan, y se repite si ninguno de los que salieron se puede capturar.
+async function listServers(ref) {
+  const found = new Map();
+  for (let round = 0; round < 3; round++) {
+    const pages = await Promise.allSettled([1, 2, 3].map(() => getHtml(`${BASE}/capitulos/${ref}`)));
+    if (!found.size && pages.every((p) => p.status === "rejected")) throw pages[0].reason;
+    for (const page of pages) {
+      const json = page.status === "fulfilled" ? extractJsonAfter(page.value, "initialLinks") : null;
+      for (const l of json ? JSON.parse(json) : []) {
+        try {
+          const url = decodeVideoLink(l.link);
+          const spanish = SPANISH.includes(l.lang) || (found.get(url)?.spanish ?? false);
+          found.set(url, { url, host: new URL(url).host, spanish });
+        } catch { /* enlace ilegible: se ignora */ }
+      }
+    }
+    if (!found.size || [...found.values()].some((s) => s.host !== FETCH_HOST && SERVERS.includes(s.host))) break;
+  }
+  return found;
+}
+
 export async function resolve(ref) {
   if (ref.startsWith("peliculas/")) {
     throw kino.error("unavailable", "Doramasia no publica el enlace de las peliculas en su pagina");
   }
-  const html = await getHtml(`${BASE}/capitulos/${ref}`);
-  const json = extractJsonAfter(html, "initialLinks");
-  const links = [];
-  for (const l of json ? JSON.parse(json) : []) {
-    try {
-      const url = decodeVideoLink(l.link);
-      const host = new URL(url).host;
-      links.push({ url, host, score: (host === PREFERRED_HOST ? 2 : 0) + (SPANISH.includes(l.lang) ? 1 : 0) });
-    } catch { /* enlace ilegible: se ignora */ }
-  }
-  if (!links.length) throw kino.error("not_found", "El capitulo no tiene enlaces de video");
-  links.sort((a, b) => b.score - a.score);
+  // Copia alternativa que Kino pide despues: "<capitulo>|<url del servidor>".
+  const bar = ref.indexOf("|");
+  if (bar !== -1) return resolveServer(ref.slice(bar + 1));
 
-  for (const { url, host } of links) {
+  const found = await listServers(ref);
+  if (!found.size) throw kino.error("not_found", "El capitulo no tiene enlaces de video");
+
+  const servers = [...found.values()].filter((s) => SERVERS.includes(s.host))
+    .sort((a, b) => b.spanish - a.spanish || SERVERS.indexOf(a.host) - SERVERS.indexOf(b.host));
+  let captures = 0;
+  for (const [i, { url, host }] of servers.entries()) {
+    if (host !== FETCH_HOST && ++captures > MAX_CAPTURES) break;
     try {
-      const r = await kino.fetch(url, { timeoutMs: 5000 });
-      const video = r.ok ? findVideo(await r.text(), r.url || url) : null;
-      if (video) {
-        const mime = /\.webm(\?|$)/i.test(video) ? "video/webm" : /\.m3u8(\?|$)/i.test(video) ? "application/vnd.apple.mpegurl" : "video/mp4";
-        return { url: video, mime };
-      }
-      log(host, "sin video directo, estado", r.status);
+      const stream = await resolveServer(url);
+      return {
+        ...stream,
+        label: host,
+        alternatives: servers.slice(i + 1, i + 9).map((s) => ({ label: s.host, ref: `${ref}|${s.url}` })),
+      };
     } catch (e) {
-      log(host, "fallo:", e.code || e.message);
+      log(host, "fallo:", e.code, e.message);
+      // Sin navegador oculto (o sin su permiso) solo queda el servidor que se lee con fetch.
+      if (e.code === "browser_unavailable" || e.code === "not_allowed") captures = MAX_CAPTURES;
     }
   }
-  throw kino.error("unavailable", "Ningun servidor compatible: " + links.map((l) => l.host).join(", "));
+  const hosts = [...new Set([...found.values()].map((s) => s.host))].join(", ");
+  throw kino.error("unavailable", "Ningun servidor dio video: " + hosts);
 }
 
 // Un trozo por enlace a /<prefix>/<slug>, desde su "<a" (el aria-label con el titulo va

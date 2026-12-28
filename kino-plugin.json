@@ -1,7 +1,7 @@
 {
   "id": "doramasia",
   "name": "Doramasia",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "apiVersion": 37,
   "entry": "plugin.js",
   "description": "Doramas, peliculas y variedades de doramasia.com",
@@ -19,8 +19,13 @@
     "brittanytotalunder.com",
     "voe.sx",
     "ghbrisk.com",
-    "primeload.co"
+    "primeload.co",
+    "streamtape.com",
+    "callistanise.com",
+    "m1xdrop.bz"
   ],
+  "browser": true,
+  "streamHosts": "any",
   "capabilities": [
     "search",
     "home",
