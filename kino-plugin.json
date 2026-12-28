@@ -1,12 +1,14 @@
 {
   "id": "doramasia",
   "name": "Doramasia",
-  "version": "1.0.10",
+  "version": "1.0.12",
   "apiVersion": 37,
   "entry": "plugin.js",
   "description": "Doramas, peliculas y variedades de doramasia.com",
   "author": "comunidad",
   "homepage": "https://doramasia.com/",
+  "icon": "icon.png",
+  "categories": ["series", "movies"],
   "hosts": [
     "doramasia.com",
     "embedshortener.co",

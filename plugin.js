@@ -149,6 +149,18 @@ export async function home() {
   }
 }
 
+// ---------- categorias ----------
+export async function categories() {
+  const out = [];
+  const seen = new Set();
+  for (const [prefix, title] of [["doramas", "Doramas"], ["peliculas", "Peliculas"], ["variedades", "Variedades"]]) {
+    if (seen.has(prefix)) continue;
+    seen.add(prefix);
+    out.push({ id: prefix, title, ref: prefix });
+  }
+  return out;
+}
+
 // ---------- browse ----------
 export async function browse(ref, cursor) {
   await null;
