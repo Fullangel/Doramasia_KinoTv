@@ -1,4 +1,15 @@
+Doramasia para Kino TV
+Copyright 2026 Fullangel
+
+Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
+This repository includes the Kino plugin SDK (sdk/, examples/, fixtures/,
+contract.json and kino.d.ts):
+
 Kino plugin SDK
 Copyright 2026 kinotvapp
 
 Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
+The Doramasia name and logo belong to their respective owners and are not
+covered by this license.
