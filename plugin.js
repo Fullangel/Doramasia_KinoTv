@@ -454,7 +454,7 @@ function tabLink({ id, label }, chosen) {
   };
 }
 
-function immersiveScreen(tab, page, failed, { device, insets }) {
+function immersiveScreen(tab, page, failed, { device, insets, caps }) {
   const tv = device === "tv";
   const top = (insets?.top || 0) + (tv ? 16 : 4);
   const links = { type: "SingleChildScrollView", direction: "horizontal", children: [{ type: "Row", gap: 4, children: TABS.map((t) => tabLink(t, tab)) }] };
@@ -470,26 +470,29 @@ function immersiveScreen(tab, page, failed, { device, insets }) {
   let stage = { type: "SizedBox", height: 160, fill: true };
   if (stars.length) stage = { type: "PageView", key: "destacados-" + tab, autoPlayMs: 7000, children: stars.map(coverPage) };
   else if (!page && !failed) stage = { type: "Skeleton", shape: "block", height: STAGE_HEIGHT, fill: true };
-  const below = failed ? failedNodes(failed) : page ? railsOf(tab, page.rows) : SKELETON.slice(1);
+  // En el celular los destacados ya pasan solos arriba: no se repiten en una fila.
+  const cards = !tv && page && !failed && page.rows.filter((row) => row.id !== "destacados" || !stars.length).map((row) => cardRow(tab, row, false));
+  const below = failed ? failedNodes(failed) : cards || (page ? railsOf(tab, page.rows) : SKELETON.slice(1));
+  const side = cards ? 0 : 16;
   return {
     type: "Scaffold", immersive: true,
+    ...(cards && caps.includes("lifecycle") ? { lifecycle: { show: "show" } } : {}),
     body: {
       type: "SingleChildScrollView", key: "cuerpo-" + tab,
       children: [
         { type: "Stack", fill: true, children: [stage, ...header] },
-        { type: "Column", fill: true, gap: 24, padding: { start: 16, end: 16, top: 16, bottom: 48 }, children: below },
+        { type: "Column", fill: true, gap: 24, padding: { start: side, end: side, top: 16, bottom: 48 }, children: below },
       ],
     },
   };
 }
 
-// ---------- portada de TV ----------
-// Al estilo de las apps de TV: el fondo, el titulo y el texto siguen a la tarjeta con el foco. Lo hace
-// Kino con `focusData` y `focusSlot`, sin llamar al plugin.
-const TV_FIRST = ["destacados", "tendencias", "episodios", "proximos", "peliculas"];
-const TV_TITLES = { tendencias: "Top 10 en tendencia", episodios: "Nuevos capítulos", peliculas: "Películas" };
+// ---------- filas de la portada inmersiva ----------
+// Las comparten el celular y la TV. En la TV cada tarjeta lleva ademas `focusData`.
+const FIRST_ROWS = ["destacados", "tendencias", "episodios", "proximos", "peliculas"];
+const ROW_TITLES = { tendencias: "Top 10 en tendencia", episodios: "Nuevos capítulos", peliculas: "Películas" };
 // Una pantalla admite 600 nodos y cada tarjeta usa 5 o 6.
-const TV_CARDS = 10;
+const ROW_CARDS = 10;
 
 // Fichas pedidas aparte, por ref. El servidor rechaza una consulta con 30 titulos; con 10 responde.
 const looked = new Map();
@@ -510,19 +513,19 @@ async function lookUp(refs) {
   }));
 }
 
-// Filas de una pestaña para la TV, con la sinopsis que la portada del sitio no trae.
-async function tvPage(tab) {
+// Filas de una pestaña, con la sinopsis que la portada del sitio no trae.
+async function fullPage(tab) {
   const page = pages.get(tab)?.page || await loadPage(tab);
-  if (page.tv) return page.tv;
+  if (page.full) return page.full;
   let rows = page.rows;
   if (tab === "inicio") {
     const all = [...(page.stars.length ? [{ id: "destacados", title: "Destacados", items: page.stars }] : []), ...rows];
-    const first = TV_FIRST.map((id) => all.find((row) => row.id === id)).filter(Boolean);
-    rows = [...first, ...all.filter((row) => !first.includes(row))].map((row) => ({ ...row, title: TV_TITLES[row.id] || row.title }));
+    const first = FIRST_ROWS.map((id) => all.find((row) => row.id === id)).filter(Boolean);
+    rows = [...first, ...all.filter((row) => !first.includes(row))].map((row) => ({ ...row, title: ROW_TITLES[row.id] || row.title }));
   }
-  rows = withItems(rows.map((row) => ({ ...row, items: row.items.filter((i) => i.backdrop || i.poster).slice(0, TV_CARDS) })));
+  rows = withItems(rows.map((row) => ({ ...row, items: row.items.filter((i) => i.backdrop || i.poster).slice(0, ROW_CARDS) })));
   await lookUp(rows.flatMap((row) => row.items).filter((i) => !i.overview).map((i) => i.ref));
-  page.tv = rows.map((row) => ({
+  page.full = rows.map((row) => ({
     ...row,
     items: row.items.map((item) => {
       const more = looked.get(item.ref);
@@ -531,7 +534,7 @@ async function tvPage(tab) {
       return more ? { ...item, year, overview: item.overview || more.overview, genres: item.genres?.length ? item.genres : more.genres } : item;
     }),
   }));
-  return page.tv;
+  return page.full;
 }
 
 const isCount = (badge) => / ep\.$/.test(badge);
@@ -561,11 +564,11 @@ function focusOf({ ref, kind, id, title, ...item }) {
 
 const openTitle = ({ ref, kind, id, title }) => ({ go: { title: { ref, kind, id, title } } });
 
-function wideCard(item, key, rowId) {
+function wideCard(item, key, rowId, tv) {
   const note = item.note || cardNote(item, rowId);
   const bar = item.fraction > 0;
   return {
-    type: "Stack", key, width: 200, borderRadius: "medium", onTap: openTitle(item), focusData: focusOf(item),
+    type: "Stack", key, width: 200, borderRadius: "medium", onTap: openTitle(item), ...(tv ? { focusData: focusOf(item) } : {}),
     children: [
       { type: "Image", url: item.backdrop || item.poster, alt: item.title, width: 200, aspect: "16:9", fit: "cover", focus: item.backdrop ? "center" : "top" },
       { type: "Image", url: SHADE_BOTTOM, fit: "cover", positioned: { left: 0, right: 0, bottom: 0, height: bar ? 88 : 76 } },
@@ -577,13 +580,13 @@ function wideCard(item, key, rowId) {
 }
 
 // Caratula con su puesto detras. El foco va en la caratula, no en el numero.
-function topCard(item, key, index) {
+function topCard(item, key, index, tv) {
   const ten = index === 9;
   return {
     type: "Stack", width: ten ? 200 : 160, height: 160,
     children: [
       { type: "Image", url: TOP_NUMBERS[index], alt: String(index + 1), fit: "contain", positioned: { left: 0, bottom: 6, width: ten ? 126 : 80, height: 118 } },
-      { type: "Image", key, url: item.poster || item.backdrop, alt: item.title, fit: "cover", borderRadius: "medium", onTap: openTitle(item), focusData: focusOf(item), positioned: { right: 4, top: 4, width: 100, height: 150 } },
+      { type: "Image", key, url: item.poster || item.backdrop, alt: item.title, fit: "cover", borderRadius: "medium", onTap: openTitle(item), ...(tv ? { focusData: focusOf(item) } : {}), positioned: { right: 4, top: 4, width: 100, height: 150 } },
     ],
   };
 }
@@ -598,24 +601,28 @@ const moreCard = (ref, title, key) => ({
 
 const cardKey = (tab, row, item) => `${tab}-${row.id}-${item.id}`;
 
-function tvRow(tab, row) {
+function cardRow(tab, row, tv) {
+  const side = tv ? 48 : 16;
   const cards = row.id === "tendencias"
-    ? row.items.map((item, i) => topCard(item, cardKey(tab, row, item), i))
-    : row.items.map((item) => wideCard(item, cardKey(tab, row, item), row.id));
+    ? row.items.map((item, i) => topCard(item, cardKey(tab, row, item), i, tv))
+    : row.items.map((item) => wideCard(item, cardKey(tab, row, item), row.id, tv));
   if (row.ref) cards.push(moreCard(row.ref, row.title, `${tab}-${row.id}-mas`));
   return {
     type: "Column", fill: true, gap: 4,
     children: [
-      { type: "Text", text: row.title, style: "label", bold: true, margin: { start: 48 } },
-      { type: "SingleChildScrollView", key: `${tab}-${row.id}`, direction: "horizontal", children: [{ type: "Row", gap: 12, padding: { start: 48, end: 48, top: 4, bottom: 4 }, children: cards }] },
+      { type: "Text", text: row.title, style: tv ? "label" : "h5", bold: true, margin: { start: side } },
+      { type: "SingleChildScrollView", key: `${tab}-${row.id}`, direction: "horizontal", children: [{ type: "Row", gap: 12, padding: { start: side, end: side, top: 4, bottom: 4 }, children: cards }] },
     ],
   };
 }
 
+// ---------- portada de TV ----------
+// Al estilo de las apps de TV: el fondo, el titulo y el texto siguen a la tarjeta con el foco. Lo hace
+// Kino con `focusData` y `focusSlot`, sin llamar al plugin.
 function tvScreen(tab, rows, failed, caps) {
   const first = rows?.length ? focusOf(rows[0].items[0]) : null;
   const below = failed ? [{ type: "Column", fill: true, gap: 12, padding: { start: 48, end: 48 }, children: failedNodes(failed) }]
-    : rows ? rows.map((row) => tvRow(tab, row))
+    : rows ? rows.map((row) => cardRow(tab, row, true))
       : [{ type: "Row", gap: 12, padding: { start: 48, end: 48, top: 32 }, children: [1, 2, 3, 4].map(() => ({ type: "Skeleton", shape: "card", flex: 1 })) }];
   return {
     type: "Scaffold", immersive: true,
@@ -706,7 +713,7 @@ export async function playerEvent(event, context) {
 async function shelfRow() {
   if (!canKeepPlace()) return [];
   try {
-    const places = (await kino.progress.list({ limit: 100 })).filter((p) => !p.done && typeof p.resume?.ref === "string").slice(0, TV_CARDS);
+    const places = (await kino.progress.list({ limit: 100 })).filter((p) => !p.done && typeof p.resume?.ref === "string").slice(0, ROW_CARDS);
     await lookUp(places.map((p) => p.resume.ref));
     const items = places.map((p) => {
       const item = looked.get(p.resume.ref);
@@ -719,11 +726,13 @@ async function shelfRow() {
   }
 }
 
-const tvRows = async (tab) => {
-  const [shelf, rows] = await Promise.all([tab === "inicio" ? shelfRow() : [], tvPage(tab)]);
+const fullRows = async (tab) => {
+  const [shelf, rows] = await Promise.all([tab === "inicio" ? shelfRow() : [], fullPage(tab)]);
   return [...shelf, ...rows];
 };
 const followsFocus = (device, caps) => device === "tv" && Boolean(caps?.includes("immersive") && caps.includes("focusDetails"));
+// Una TV sin detalle de foco conserva las filas de Kino.
+const hasCards = (device, caps) => Boolean(caps?.includes("immersive")) && (device !== "tv" || followsFocus(device, caps));
 
 function noticeText(e) {
   const notice = toNotice(e);
@@ -739,13 +748,14 @@ export async function screen({ state, caps, device, insets }) {
   const tv = followsFocus(device, caps);
   if (state.tab && !failed) {
     try {
-      page = tv ? await tvRows(tab) : pages.get(tab)?.page || await loadPage(tab);
+      page = pages.get(tab)?.page || await loadPage(tab);
+      if (hasCards(device, caps)) page = { stars: page.stars, rows: await fullRows(tab) };
     } catch (e) {
       failed = noticeText(e);
     }
   }
-  if (tv) return tvScreen(tab, page, failed, caps);
-  if (caps?.includes("immersive")) return immersiveScreen(tab, page, failed, { device, insets });
+  if (tv) return tvScreen(tab, page?.rows, failed, caps);
+  if (caps?.includes("immersive")) return immersiveScreen(tab, page, failed, { device, insets, caps });
   return {
     type: "Scaffold",
     appBar: {
@@ -767,8 +777,9 @@ export async function screenEvent({ name, arg, value, state, device, caps }) {
   try {
     await loadPage(tab);
     const answer = { state: { tab, failed: null } };
-    if (!followsFocus(device, caps)) return answer;
-    const [row] = await tvRows(tab);
+    if (!hasCards(device, caps)) return answer;
+    const [row] = await fullRows(tab);
+    if (device !== "tv") return answer;
     // Al cambiar de pestaña el foco se queda en ella; al abrir va a la primera tarjeta.
     return name === "tab" || !row ? answer : { ...answer, focus: cardKey(tab, row, row.items[0]) };
   } catch (e) {
