@@ -19,6 +19,7 @@
 
 - **Portada propia** con destacados y pestañas de Inicio, Doramas, Películas y Variedades.
 - **Seguir viendo, Top 10** y tarjetas con los datos de cada título, en el celular y en la TV.
+- **Próximos estrenos** marcados en su tarjeta, con un aviso que explica que aún no se pueden ver.
 - **En la TV**, el fondo, el título y la sinopsis cambian con la tarjeta seleccionada.
 - **Filas en el Inicio de Kino** con los últimos episodios y estrenos.
 - **Buscador** de series y películas.

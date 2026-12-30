@@ -20,6 +20,8 @@ const NOTICES = {
   gone: ["not_found", "Este contenido ya no está disponible en Doramasia."],
   noMovie: ["not_found", "Esta película todavía no está disponible en Doramasia."],
   noEpisode: ["not_found", "Este capítulo todavía no tiene video en Doramasia."],
+  soonSeries: ["not_found", "Este título aún no se ha estrenado. Podrás verlo aquí cuando Doramasia publique el primer capítulo."],
+  noChapters: ["not_found", "Este título todavía no tiene capítulos para ver en Doramasia. Vuelve más adelante."],
   deleted: ["not_found", "El video fue borrado de los servidores. Prueba con otro título o vuelve más adelante."],
   unsupported: ["unavailable", "Este video solo está en servidores que el plugin todavía no puede reproducir."],
   rotating: ["unavailable", "Ahora mismo no hay un servidor que funcione para esta película. Doramasia los va cambiando: prueba otra vez en un par de minutos."],
@@ -168,13 +170,15 @@ const image = (path, size) => (typeof path === "string" && path.startsWith("/") 
 // Un texto que empieza por "$" es una referencia interna de Next.js, no contenido.
 const text = (value) => (typeof value === "string" && value && !value.startsWith("$") ? value : undefined);
 
+const SOON = "Próximamente";
+const isSoon = (item) => Boolean(item.badges?.includes(SOON));
 const LIVE_STATUS = ["EN_EMISION", "SUBIENDO"];
 
 // Estado y capitulos disponibles, como los chips del sitio.
 function badgesOf(d) {
   const adult = (d.labels || []).some((l) => l.slug === "18") ? ["+18"] : [];
   const online = d.number_of_episodes_online;
-  if (d.commingSoon === true || online === 0) return ["Próximamente", ...adult];
+  if (d.commingSoon === true || online === 0) return [SOON, ...adult];
   const total = d.number_of_episodes;
   const season = (d.seasons || []).at(-1) || d;
   const badges = [];
@@ -354,7 +358,7 @@ async function tabPage(tab) {
     ...(tab === "doramas" ? [listRow("emision", "En emisión", kind)] : []),
     ...TAB_GENRES[tab].map((slug) => listRow(`${tab}:${slug}`, GENRES.find(([g]) => g === slug)[1], kind)),
   ]), tab);
-  return { stars: rows[0].items.filter((i) => i.backdrop), rows };
+  return { stars: rows[0].items.filter((i) => i.backdrop && !isSoon(i)), rows };
 }
 
 const tabOf = (tab) => (TABS.some((t) => t.id === tab) ? tab : "inicio");
@@ -381,10 +385,13 @@ async function loadPage(tab) {
   return page;
 }
 
-// Recorta en una palabra completa.
+// Recorta al final de una frase si queda bastante texto; si no, en una palabra completa.
 function shorten(value, max) {
   const line = value.replace(/\s+/g, " ").trim();
-  return line.length <= max ? line : line.slice(0, max).replace(/\s+\S*$/, "") + "…";
+  if (line.length <= max) return line;
+  const cut = line.slice(0, max);
+  const end = cut.lastIndexOf(". ");
+  return end >= max * 0.6 ? cut.slice(0, end + 1) : cut.replace(/\s+\S*$/, "") + "…";
 }
 
 function starCard(item) {
@@ -542,12 +549,12 @@ const isChapter = (badge) => /^T\d+ · Ep\. /.test(badge);
 const genresOf = (item) => (item.genres || []).slice(0, 2).map((g) => (g === "History" ? "Historia" : g));
 
 // La linea bajo el nombre: un solo dato util, segun la fila.
-function cardNote(item, rowId) {
+function cardNote(item) {
   const badges = item.badges || [];
   const chapter = badges.find(isChapter);
   if (chapter) return chapter.replace("T", "Temporada ").replace("Ep.", "Capítulo");
   const genres = genresOf(item).join(" · ");
-  if (rowId === "proximos") return genres;
+  if (isSoon(item)) return [SOON, genresOf(item)[0]].filter(Boolean).join(" · ");
   if (item.kind === "movie") return [item.year, item.runtimeMinutes && item.runtimeMinutes + " min"].filter(Boolean).join(" · ") || genres;
   return badges.find(isCount) || badges[0] || genres;
 }
@@ -563,12 +570,30 @@ function focusOf({ ref, kind, id, title, ...item }) {
 }
 
 const openTitle = ({ ref, kind, id, title }) => ({ go: { title: { ref, kind, id, title } } });
+// La ficha de Kino presenta un titulo sin estrenar como un error: se explica antes de abrirla.
+const pressCard = (item) => (isSoon(item) ? { event: "soon", arg: item.ref } : openTitle(item));
 
-function wideCard(item, key, rowId, tv) {
-  const note = item.note || cardNote(item, rowId);
+async function soonAnswer(tab, ref) {
+  const item = (await fullPage(tab)).flatMap((row) => row.items).find((i) => i.ref === ref && isSoon(i));
+  if (!item) return null;
+  // Una temporada nueva de una serie que ya tiene capitulos: hay algo que ver.
+  const serie = looked.get(ref);
+  if (serie && !isSoon(serie)) return openTitle(item);
+  const when = item.kind === "movie" ? "Podrás verla aquí cuando Doramasia la publique." : "Podrás verla aquí cuando Doramasia publique el primer capítulo.";
+  return {
+    dialog: {
+      title: item.title,
+      body: [`Esta ${item.kind === "movie" ? "película" : "serie"} aún no se ha estrenado. ${when}`, item.overview && shorten(item.overview, 300)].filter(Boolean).join("\n\n"),
+      buttons: [{ label: "Entendido", variant: "primary" }],
+    },
+  };
+}
+
+function wideCard(item, key, tv) {
+  const note = item.note || cardNote(item);
   const bar = item.fraction > 0;
   return {
-    type: "Stack", key, width: 200, borderRadius: "medium", onTap: openTitle(item), ...(tv ? { focusData: focusOf(item) } : {}),
+    type: "Stack", key, width: 200, borderRadius: "medium", onTap: pressCard(item), ...(tv ? { focusData: focusOf(item) } : {}),
     children: [
       { type: "Image", url: item.backdrop || item.poster, alt: item.title, width: 200, aspect: "16:9", fit: "cover", focus: item.backdrop ? "center" : "top" },
       { type: "Image", url: SHADE_BOTTOM, fit: "cover", positioned: { left: 0, right: 0, bottom: 0, height: bar ? 88 : 76 } },
@@ -579,14 +604,18 @@ function wideCard(item, key, rowId, tv) {
   };
 }
 
-// Caratula con su puesto detras. El foco va en la caratula, no en el numero.
+// Caratula entera con su puesto detras. Sin `aspect`, Kino dibuja toda imagen en 16:9 aunque se le de el alto.
+// El toque va en la tarjeta, no en la caratula. En la TV el nombre ya sale arriba.
+// El ancho y el alto de una caja solo pueden ser los de la escala de Kino (160, 200, 240...).
 function topCard(item, key, index, tv) {
   const ten = index === 9;
+  const number = ten ? 126 : 80;
   return {
-    type: "Stack", width: ten ? 200 : 160, height: 160,
+    type: "Stack", key, width: ten ? 200 : 160, height: tv ? 160 : 200, onTap: pressCard(item), ...(tv ? { focusData: focusOf(item) } : {}),
     children: [
-      { type: "Image", url: TOP_NUMBERS[index], alt: String(index + 1), fit: "contain", positioned: { left: 0, bottom: 6, width: ten ? 126 : 80, height: 118 } },
-      { type: "Image", key, url: item.poster || item.backdrop, alt: item.title, fit: "cover", borderRadius: "medium", onTap: openTitle(item), ...(tv ? { focusData: focusOf(item) } : {}), positioned: { right: 4, top: 4, width: 100, height: 150 } },
+      { type: "Image", url: TOP_NUMBERS[index], alt: String(index + 1), fit: "contain", aspect: `${number}:118`, positioned: { left: 0, top: 38, width: number } },
+      { type: "Image", url: item.poster || item.backdrop, alt: item.title, fit: "cover", aspect: "2:3", borderRadius: "medium", positioned: { right: 0, top: 0, width: 104 } },
+      ...(tv ? [] : [{ type: "Text", text: item.title, style: "caption", maxLines: 2, positioned: { right: 0, top: 162, width: 104 } }]),
     ],
   };
 }
@@ -605,7 +634,7 @@ function cardRow(tab, row, tv) {
   const side = tv ? 48 : 16;
   const cards = row.id === "tendencias"
     ? row.items.map((item, i) => topCard(item, cardKey(tab, row, item), i, tv))
-    : row.items.map((item) => wideCard(item, cardKey(tab, row, item), row.id, tv));
+    : row.items.map((item) => wideCard(item, cardKey(tab, row, item), tv));
   if (row.ref) cards.push(moreCard(row.ref, row.title, `${tab}-${row.id}-mas`));
   return {
     type: "Column", fill: true, gap: 4,
@@ -667,8 +696,14 @@ function tvScreen(tab, rows, failed, caps) {
 // Kino ya recuerda el minuto exacto y lo retoma al abrir el titulo; aqui solo se guarda lo que dibuja la fila.
 // Avisa al empezar, pausar y terminar: si alguien sale sin pausar, la fila muestra el capitulo sin el avance.
 const canKeepPlace = () => typeof kino.progress === "object" && kino.progress !== null;
-// `kino.progress` no admite "/" en el id.
-const placeId = (ref) => ref.replace("/", "~");
+// `kino.progress` solo admite letras, numeros y . _ ~ - en el id.
+const placeId = (ref) => ref.replace("/", "~").replace(/[^A-Za-z0-9._~-]/g, "").slice(0, 128);
+// "<nombre>-1x11" es el capitulo 11. Ese nombre casi siempre es el de la serie; si no, `episodes` guarda cual es.
+const serieOf = (chapterRef) => chapterRef.replace(/-\d+x\d+$/, "");
+function serieRef(chapterRef) {
+  const name = serieOf(chapterRef);
+  return kino.storage.get("serie:" + name) || name.replace(/[^A-Za-z0-9._~-]/g, "");
+}
 const FINISHED = 0.93;
 
 function chapterName(season, number) {
@@ -677,7 +712,7 @@ function chapterName(season, number) {
 
 async function keepPlace(type, { kind, ref, season = 1, episode, positionMs, durationMs }) {
   const movie = kind === "movie";
-  const titleRef = movie ? ref : ref.replace(/-\d+x\d+$/, "");
+  const titleRef = movie ? ref : serieRef(ref);
   const id = placeId(titleRef);
   const chapter = movie ? "" : chapterName(season, episode);
   const place = { ref: titleRef, season, episode, at: Date.now() };
@@ -770,6 +805,13 @@ export async function screen({ state, caps, device, insets }) {
 }
 
 export async function screenEvent({ name, arg, value, state, device, caps }) {
+  if (name === "soon") {
+    try {
+      return await soonAnswer(tabOf(state.tab), arg);
+    } catch (e) {
+      return { toast: noticeText(e) };
+    }
+  }
   // De vuelta del reproductor: se dibuja otra vez para poner al dia "Seguir viendo".
   if (name === "show") return { state: { shown: Date.now() } };
   if (!["open", "tab", "retry"].includes(name)) return null;
@@ -884,10 +926,15 @@ export const episodes = guarded(async (ref) => {
   if (!serie) throw failure("gone", "no existe la serie " + slug);
   const seasons = [...new Set((serie.seasons || []).map((x) => x.season_number))];
   const lists = await Promise.all((seasons.length ? seasons : [1]).map((n) => seasonEpisodes(serie._id, n)));
+  const chapters = lists.flat().sort((a, b) => a.season - b.season || a.number - b.number);
+  if (!chapters.length) throw failure(isSoon(itemOf(serie)) ? "soonSeries" : "noChapters", "serie sin capitulos: " + slug);
+  try {
+    for (const name of new Set(chapters.map((e) => serieOf(e.ref)))) if (name !== slug) kino.storage.set("serie:" + name, ref);
+  } catch { /* almacen lleno: "Seguir viendo" usa el nombre del capitulo */ }
   const { runtimeMinutes, ...info } = infoOf(serie);
   return {
     series: { ...info, id: slug },
-    episodes: lists.flat().sort((a, b) => a.season - b.season || a.number - b.number),
+    episodes: chapters,
   };
 });
 
