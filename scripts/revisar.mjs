@@ -1,0 +1,73 @@
+// Revision diaria: ejecuta el plugin contra doramasia.com y falla si algo dejo de funcionar.
+// No comprueba que el video se reproduzca: el navegador oculto solo existe dentro de Kino.
+//   node scripts/revisar.mjs
+
+const storage = new Map();
+globalThis.kino = {
+  log: () => {},
+  error: (code, message, extra) => Object.assign(new Error(message), { code, ...extra }),
+  storage: { get: (k) => storage.get(k) ?? null, set: (k, v) => storage.set(k, v) },
+  fetch: (url, { timeoutMs = 15000, ...init } = {}) => fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) }),
+  // Da por bueno cualquier servidor compatible: aqui se comprueba que los enlaces salgan.
+  browser: { capture: async (url) => ({ media: [{ url: url + "/video.m3u8", headers: {} }] }) },
+};
+
+const plugin = await import("../plugin.js");
+
+function need(ok, message) {
+  if (!ok) throw new Error(message);
+}
+
+// Basta con que uno de varios titulos tenga enlaces: uno suelto puede no tener servidor.
+async function anyResolves(refs) {
+  const errors = [];
+  for (const ref of refs) {
+    try {
+      const { label } = await plugin.resolve(ref);
+      return `${ref} en ${label}`;
+    } catch (e) {
+      errors.push(`${ref}: ${e.message}`);
+    }
+  }
+  throw new Error("ningun titulo dio enlaces. " + errors.join(" | "));
+}
+
+const checks = {
+  async portada() {
+    const rows = await plugin.home();
+    need(rows.length >= 5, `solo ${rows.length} filas`);
+    return `${rows.length} filas`;
+  },
+  async buscador() {
+    const items = await plugin.search({ q: "love" });
+    need(items.length, "sin resultados para love");
+    return `${items.length} resultados`;
+  },
+  async capitulos() {
+    const { items } = await plugin.browse("doramas");
+    need(items.length, "la lista de doramas esta vacia");
+    const refs = [];
+    for (const { ref } of items.slice(0, 5)) {
+      const { episodes } = await plugin.episodes(ref);
+      if (episodes.length) refs.push(episodes[0].ref);
+    }
+    need(refs.length, "ningun dorama tiene capitulos");
+    return anyResolves(refs);
+  },
+  async peliculas() {
+    const { items } = await plugin.browse("peliculas");
+    need(items.length, "la lista de peliculas esta vacia");
+    return anyResolves(items.slice(0, 8).map((i) => i.ref));
+  },
+};
+
+const results = await Promise.all(Object.entries(checks).map(async ([name, check]) => {
+  try {
+    console.log(`bien   ${name}: ${await check()}`);
+    return true;
+  } catch (e) {
+    console.log(`FALLA  ${name}: ${e.message}`);
+    return false;
+  }
+}));
+process.exit(results.every(Boolean) ? 0 : 1);

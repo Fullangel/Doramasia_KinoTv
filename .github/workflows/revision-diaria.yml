@@ -1,0 +1,28 @@
+name: Revision diaria
+
+# Avisa por correo (el aviso normal de GitHub) si doramasia.com cambia y el plugin deja de leerlo.
+on:
+  schedule:
+    - cron: "17 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Revisar portada, buscador, capitulos y peliculas
+        # Tres intentos separados por 15 minutos: una caida breve del sitio no es un aviso.
+        run: |
+          for intento in 1 2 3; do
+            node scripts/revisar.mjs && exit 0
+            [ "$intento" = 3 ] || sleep 900
+          done
+          exit 1

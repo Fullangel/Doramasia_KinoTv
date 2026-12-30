@@ -1,7 +1,7 @@
 {
   "id": "doramasia",
   "name": "Doramasia",
-  "version": "1.3.3",
+  "version": "1.4.0",
   "apiVersion": 37,
   "entry": "plugin.js",
   "description": "Doramas, películas y variedades de Asia, tomados de doramasia.com, con portada propia, buscador y categorías por género. No pide cuenta. Plugin no oficial.",
@@ -23,7 +23,8 @@
     "primeload.co",
     "streamtape.com",
     "callistanise.com",
-    "m1xdrop.bz"
+    "m1xdrop.bz",
+    "uqload.vc"
   ],
   "browser": true,
   "streamHosts": "any",

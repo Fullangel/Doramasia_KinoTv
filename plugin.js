@@ -65,13 +65,6 @@ async function getHtml(url) {
   return r.text();
 }
 
-function decodeEntities(text) {
-  return text
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-}
-
 // ---------- datos de Next.js ----------
 // La pagina lleva sus datos en trozos self.__next_f.push([1,"..."]): se unen en un solo texto.
 function flightOf(html) {
@@ -622,23 +615,21 @@ export const episodes = guarded(async (ref) => {
 });
 
 // ---------- resolve ----------
-// Servidores que sabemos reproducir, el mejor primero. primeload.co trae el video en su HTML; los
-// demas lo arman con sus scripts y hay que abrirlos en el navegador oculto. Fuera de la lista:
+// Servidores que sabemos reproducir, el mejor primero. Todos arman el video con sus scripts y hay
+// que abrirlos en el navegador oculto. Fuera de la lista:
 // bysefujedu.com (captcha) y do7go.com (verificacion de Cloudflare), que Kino no puede pasar.
-const SERVERS = ["primeload.co", "voe.sx", "callistanise.com", "streamtape.com", "m1xdrop.bz", "ghbrisk.com"];
-const FETCH_HOST = "primeload.co";
+const SERVERS = ["voe.sx", "primeload.co", "callistanise.com", "uqload.vc", "streamtape.com", "m1xdrop.bz", "ghbrisk.com"];
 const SPANISH = ["13109", "38"];
 // La extension va en la ruta: los pixeles de estadisticas llevan la URL del video en su query.
 const VIDEO_REQUEST = "^[^?#]+(\\.m3u8|\\.mpd|\\.mp4|/master\\.txt)|/get_video\\?";
 // resolve tiene 75 s en total: caben tres capturas de 18 s.
 const MAX_CAPTURES = 3;
 
-function findVideo(html, embedUrl) {
-  const source = /var\s+source\s*=\s*'([^']+\.(?:mp4|m3u8|webm)[^']*)'/i.exec(html);
-  if (source) return new URL(source[1], embedUrl).href;
-  const direct = /https?:\/\/[^"'\s<>]+\.(?:mp4|m3u8|webm)(?:\?[^"'\s<>]*)?/i.exec(html);
-  return direct ? decodeEntities(direct[0]) : null;
-}
+// Como le fue a cada servidor la ultima vez: los que funcionaron van primero y los que fallaron
+// al final. Se olvida en una hora, por si se recuperan.
+const HEALTH_TTL = 60 * 60 * 1000;
+const noteServer = (host, works) => kino.storage.set("server:" + host, works ? "ok" : "fail", { ttlMs: HEALTH_TTL });
+const serverRank = (host) => ({ ok: 0, fail: 2 })[kino.storage.get("server:" + host)] ?? 1;
 
 function mimeOf(url) {
   const path = url.split(/[?#]/)[0];
@@ -660,12 +651,6 @@ async function assertAlive(url) {
 
 // Stream de un servidor; lanza si no da video.
 async function resolveServer(url) {
-  if (new URL(url).host === FETCH_HOST) {
-    const r = await kino.fetch(url, { timeoutMs: 5000 });
-    const video = r.ok ? findVideo(await r.text(), r.url || url) : null;
-    if (!video) throw kino.error("unavailable", "sin video, estado " + r.status);
-    return { url: video, mime: mimeOf(video) };
-  }
   await assertAlive(url);
   const page = await kino.browser.capture(url, { match: VIDEO_REQUEST, timeoutMs: 18000 });
   // Sin los headers de la pagina (Referer, cookies) varios servidores responden 403.
@@ -697,7 +682,7 @@ async function episodeServers(ref) {
     for (const page of pages) {
       if (page.status === "fulfilled") addLinks(found, arraysOf(flightOf(page.value), "initialLinks")[0]);
     }
-    if (!found.size || [...found.values()].some((s) => s.host !== FETCH_HOST && SERVERS.includes(s.host))) break;
+    if (!found.size || [...found.values()].some((s) => SERVERS.includes(s.host))) break;
   }
   return found;
 }
@@ -728,15 +713,16 @@ export const resolve = guarded(async (ref) => {
   if (!found.size) throw failure("noEpisode", "capitulo sin enlaces: " + ref);
 
   const servers = [...found.values()].filter((s) => SERVERS.includes(s.host))
-    .sort((a, b) => b.spanish - a.spanish || SERVERS.indexOf(a.host) - SERVERS.indexOf(b.host));
+    .sort((a, b) => b.spanish - a.spanish || serverRank(a.host) - serverRank(b.host) || SERVERS.indexOf(a.host) - SERVERS.indexOf(b.host));
   const hosts = [...new Set([...found.values()].map((s) => s.host))].join(", ");
   if (!servers.length) throw failure("unsupported", "sin servidor compatible: " + hosts);
   let captures = 0;
   let notice = "deleted";
   for (const [i, { url, host }] of servers.entries()) {
-    if (captures >= MAX_CAPTURES && host !== FETCH_HOST) break;
+    if (captures >= MAX_CAPTURES) break;
     try {
       const stream = await resolveServer(url);
+      noteServer(host, true);
       return {
         ...stream,
         label: host,
@@ -749,9 +735,11 @@ export const resolve = guarded(async (ref) => {
       log(host, "fallo:", e.code, e.message);
       // Si hay varios motivos se cuenta el mas util: permiso, servidor caido y, solo si fueron todos, borrado.
       if (notice !== "browser" && e.code !== "not_found") notice = videoNotice(e);
-      if (host !== FETCH_HOST && e.code !== "not_found") captures++;
-      // Sin navegador oculto (o sin su permiso) solo queda el servidor que se lee con fetch.
-      if (e.code === "browser_unavailable" || e.code === "not_allowed") captures = MAX_CAPTURES;
+      if (e.code !== "not_found") captures++;
+      // Sin navegador oculto (o sin su permiso) no se puede con ninguno.
+      if (e.code === "browser_unavailable" || e.code === "not_allowed") break;
+      // Un archivo borrado o el navegador ocupado no dicen nada del servidor.
+      if (e.code !== "not_found" && e.code !== "busy") noteServer(host, false);
     }
   }
   throw failure(notice, "ningun servidor dio video: " + hosts);
