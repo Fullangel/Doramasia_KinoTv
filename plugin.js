@@ -7,23 +7,62 @@ function log(...args) {
   try { kino.log(...args); } catch { /* no-op */ }
 }
 
+// ---------- avisos ----------
+// Todo lo que la persona puede leer cuando algo falla: [codigo de Kino, frase]. Kino solo muestra la
+// frase con uno de sus cinco codigos y si no parece codigo ni lleva direcciones web.
+const NOTICES = {
+  down: ["unavailable", "Doramasia está fuera de servicio en este momento. No es un problema de tu dispositivo. Vuelve a intentarlo más tarde."],
+  offline: ["unavailable", "No se pudo conectar con Doramasia. Revisa tu conexión a internet y vuelve a intentarlo."],
+  slow: ["unavailable", "Doramasia está tardando demasiado en responder. Vuelve a intentarlo en unos minutos."],
+  crowded: ["rate_limited", "Doramasia recibió demasiadas consultas seguidas. Espera un minuto y vuelve a intentarlo."],
+  rejected: ["unavailable", "Doramasia no aceptó la conexión en este momento. Vuelve a intentarlo más tarde."],
+  unreadable: ["unavailable", "No se pudo leer la información de Doramasia. Si sigue pasando, busca una actualización de este plugin."],
+  gone: ["not_found", "Este contenido ya no está disponible en Doramasia."],
+  noMovie: ["not_found", "Esta película todavía no está disponible en Doramasia."],
+  noEpisode: ["not_found", "Este capítulo todavía no tiene video en Doramasia."],
+  deleted: ["not_found", "El video fue borrado de los servidores. Prueba con otro título o vuelve más adelante."],
+  unsupported: ["unavailable", "Este video solo está en servidores que el plugin todavía no puede reproducir."],
+  browser: ["unavailable", "Para reproducir este video hace falta el navegador oculto. Revisa los permisos del plugin en Ajustes."],
+  servers: ["unavailable", "Los servidores de video no respondieron. Vuelve a intentarlo en unos minutos."],
+};
+
+// El detalle tecnico solo va al registro del plugin; la persona lee la frase.
+function failure(name, detail) {
+  const [code, userMessage] = NOTICES[name];
+  return kino.error(code, detail, { userMessage });
+}
+
+function statusFailure(status, what) {
+  const name = status === 404 || status === 410 ? "gone" : status === 429 ? "crowded" : status >= 500 ? "down" : "rejected";
+  return failure(name, what + " respondio " + status);
+}
+
+// Aviso para un video que no se pudo sacar de su servidor.
+const videoNotice = ({ code }) => (code === "not_found" ? "deleted" : code === "browser_unavailable" || code === "not_allowed" ? "browser" : "servers");
+
+// Convierte cualquier error (red, codigo, datos inesperados) en uno de los avisos de arriba.
+const NOTICE_OF = { network: "offline", timeout: "slow", rate_limited: "crowded", not_found: "gone" };
+function toNotice(e) {
+  // Kino ya explica por su cuenta que la persona no aprobo un sitio.
+  if (e?.userMessage || e?.code === "host_not_allowed") return e;
+  return failure(NOTICE_OF[e?.code] || "unreadable", [e?.code, e?.message || String(e)].filter(Boolean).join(": "));
+}
+
+// Envuelve lo que Kino llama: ningun error sale sin pasar por toNotice.
+const guarded = (run) => async (...args) => {
+  try {
+    return await run(...args);
+  } catch (e) {
+    const notice = toNotice(e);
+    log("error:", notice.code, notice.message);
+    throw notice;
+  }
+};
+
 async function getHtml(url) {
-  let r;
-  try {
-    r = await kino.fetch(url);
-  } catch (e) {
-    const msg = e && e.message ? e.message : String(e);
-    throw new Error("doramasia no respondio: " + msg);
-  }
-  if (!r.ok) throw new Error("doramasia respondio " + r.status);
-  let text;
-  try {
-    text = await r.text();
-  } catch (e) {
-    const msg = e && e.message ? e.message : String(e);
-    throw new Error("doramasia no pudo leerse: " + msg);
-  }
-  return text;
+  const r = await kino.fetch(url);
+  if (!r.ok) throw statusFailure(r.status, "doramasia");
+  return r.text();
 }
 
 function decodeEntities(text) {
@@ -80,8 +119,10 @@ async function api(query, variables) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ query, variables }),
   });
+  // Con el servidor caido o una conexion rechazada llega una pagina HTML, no JSON.
+  if (r.status === 403 || r.status === 429 || r.status >= 500) throw statusFailure(r.status, "catalogo");
   const answer = JSON.parse(await r.text());
-  if (!answer.data) throw kino.error("unavailable", `catalogo respondio ${r.status}: ${answer.errors?.[0]?.message}`);
+  if (!answer.data) throw failure("unreadable", `catalogo respondio ${r.status}: ${answer.errors?.[0]?.message}`);
   return answer.data;
 }
 
@@ -112,7 +153,7 @@ async function findMovieAction(ref) {
       } catch { /* script caido: se prueban los demas */ }
     }
   }));
-  if (!action) throw kino.error("unavailable", "la web ya no publica getMovieLinks");
+  if (!action) throw failure("unreadable", "la web ya no publica getMovieLinks");
   log("nuevo id de getMovieLinks:", action);
   kino.storage.set(MOVIE_ACTION_KEY, action);
   return action;
@@ -121,7 +162,7 @@ async function findMovieAction(ref) {
 async function movieLinks(ref, movieId) {
   let r = await postMovieAction(kino.storage.get(MOVIE_ACTION_KEY) || MOVIE_ACTION, movieId);
   if (r.status === 404 || r.status === 409) r = await postMovieAction(await findMovieAction(ref), movieId);
-  if (!r.ok) throw kino.error("unavailable", "getMovieLinks respondio " + r.status);
+  if (!r.ok) throw statusFailure(r.status, "getMovieLinks");
   // La respuesta trae una linea por trozo; la 1 es el resultado.
   const line = /^1:(\[.*)$/m.exec(await r.text());
   return line ? JSON.parse(line[1]) : [];
@@ -219,14 +260,21 @@ async function listRow(ref, title, genre) {
     return { id: ref.replace(":", "-"), title, ref, genre, items: (await listPage(ref)).items };
   } catch (e) {
     log("fila", ref, "fallo:", e.code || "", e.message);
-    return { id: ref.replace(":", "-"), title, items: [] };
+    return { id: ref.replace(":", "-"), title, items: [], error: e };
   }
 }
 
 const withItems = (rows) => rows.filter((row) => row.items.length);
 
+// Las filas con titulos; si no queda ninguna, el motivo por el que fallo la primera.
+function filledRows(rows, where) {
+  const filled = withItems(rows);
+  if (!filled.length) throw rows.find((row) => row.error)?.error || failure("unreadable", "sin filas en " + where);
+  return filled;
+}
+
 // ---------- search ----------
-export async function search(query) {
+export const search = guarded(async (query) => {
   const q = String(query.q || query.originalTitle || "").trim();
   if (!q) return [];
   const { doramas, movies } = await api(`query($q: String!) {
@@ -234,7 +282,7 @@ export async function search(query) {
     movies: searchFullMovies(input: $q, page: 1, perPage: 30) { items { ${MOVIE_FIELDS} } }
   }`, { q });
   return [...uniqueItems(doramas.items), ...uniqueItems(movies.items)];
-}
+});
 
 // ---------- home ----------
 // La portada del sitio: el destacado y sus mismas filas, en su orden.
@@ -268,7 +316,7 @@ async function frontPage() {
     };
   };
 
-  const rows = withItems([
+  const rows = filledRows([
     { id: "episodios", title: "Últimos episodios", genre: "doramas", items: uniqueItems(arraysOf(flight, "initialEpisodes")[0], episodeItem) },
     { id: "doramas", title: "Últimos doramas", ref: "doramas", genre: "doramas", items: latest },
     { id: "emision", title: "Doramas en emisión", ref: "emision", genre: "doramas", items: uniqueItems(airing, seasonItem) },
@@ -277,13 +325,13 @@ async function frontPage() {
     { id: "tendencias-peliculas", title: "Películas en tendencia", genre: "peliculas", items: uniqueItems(trendingMovies) },
     { id: "variedades", title: "Últimos TV Shows", ref: "variedades", genre: "entretenimiento", items: uniqueItems(shows) },
     { id: "temporadas", title: "Nuevas temporadas", genre: "doramas", items: uniqueItems(fresh, seasonItem) },
-  ]);
+  ], "portada");
   return { rows, featured, upcoming };
 }
 
-export async function home() {
+export const home = guarded(async () => {
   return (await frontPage()).rows;
-}
+});
 
 // ---------- seccion propia ----------
 const TABS = [{ id: "inicio", label: "Inicio" }, ...SECTIONS.map(([id, label]) => ({ id, label }))];
@@ -306,25 +354,23 @@ async function tabPage(tab) {
     const soon = uniqueItems(upcoming, (d) => (d.__typename === "Season" ? seasonItem(d) : itemOf(d)));
     return { stars: uniqueItems(featured), rows: withItems([...rows, { id: "proximos", title: "Próximos estrenos", items: soon }]) };
   }
-  const label = SECTIONS.find(([id]) => id === tab)[1];
   const kind = { doramas: "doramas", peliculas: "peliculas", variedades: "entretenimiento" }[tab];
-  const rows = withItems(await Promise.all([
+  const rows = filledRows(await Promise.all([
     listRow(tab, tab === "variedades" ? "Todas las variedades" : "Más recientes", kind),
     ...(tab === "doramas" ? [listRow("emision", "En emisión", kind)] : []),
     ...TAB_GENRES[tab].map((slug) => listRow(`${tab}:${slug}`, GENRES.find(([g]) => g === slug)[1], kind)),
-  ]));
-  if (!rows.length) throw kino.error("unavailable", "sin filas en " + label);
+  ]), tab);
   return { stars: rows[0].items.filter((i) => i.backdrop), rows };
 }
 
 const tabOf = (tab) => (TABS.some((t) => t.id === tab) ? tab : "inicio");
 
-export async function section({ tab }) {
+export const section = guarded(async ({ tab }) => {
   const chosen = tabOf(tab);
   const { stars, rows } = await tabPage(chosen);
   const featured = chosen === "inicio" ? withItems([{ id: "destacados", title: "Destacados", items: stars }]) : [];
   return { tabs: TABS, tab: chosen, hero: heroOf(stars[0]), rows: [...featured, ...rows] };
-}
+});
 
 // ---------- pantalla propia ----------
 // La misma portada dibujada por el plugin: es la unica forma de tener el logo en la barra.
@@ -362,8 +408,9 @@ const SKELETON = [
   { type: "Row", gap: 12, children: [1, 2, 3].map(() => ({ type: "Skeleton", shape: "card", flex: 1 })) },
 ];
 
-const FAILED = [
-  { type: "errorState", title: "Doramasia no respondió", text: "Revisa tu conexión y vuelve a intentarlo." },
+// `failed` es la frase del aviso, que screenEvent guarda en el estado.
+const failedNodes = (failed) => [
+  { type: "errorState", title: "No se pudo cargar Doramasia", text: failed },
   { type: "ElevatedButton", icon: "refresh", labelText: "Reintentar", onPressed: "retry", alignSelf: "center", autofocus: true },
 ];
 
@@ -429,7 +476,7 @@ function immersiveScreen(tab, page, failed, { device, insets }) {
   let stage = { type: "SizedBox", height: 160, fill: true };
   if (stars.length) stage = { type: "PageView", key: "destacados-" + tab, autoPlayMs: 7000, children: stars.map(coverPage) };
   else if (!page && !failed) stage = { type: "Skeleton", shape: "block", height: STAGE_HEIGHT, fill: true };
-  const below = failed ? FAILED : page ? railsOf(tab, page.rows) : SKELETON.slice(1);
+  const below = failed ? failedNodes(failed) : page ? railsOf(tab, page.rows) : SKELETON.slice(1);
   return {
     type: "Scaffold", immersive: true,
     body: {
@@ -442,11 +489,25 @@ function immersiveScreen(tab, page, failed, { device, insets }) {
   };
 }
 
+function noticeText(e) {
+  const notice = toNotice(e);
+  log("pantalla:", notice.code, notice.message);
+  return notice.userMessage || NOTICES.rejected[1];
+}
+
 export async function screen({ state, caps, device, insets }) {
   const tab = tabOf(state.tab);
   // Kino pudo cerrar el motor con la pantalla abierta: entonces se carga otra vez.
-  const page = state.tab && !state.failed ? pages.get(tab)?.page || await loadPage(tab) : null;
-  if (caps?.includes("immersive")) return immersiveScreen(tab, page, state.failed, { device, insets });
+  let { failed } = state;
+  let page = null;
+  if (state.tab && !failed) {
+    try {
+      page = pages.get(tab)?.page || await loadPage(tab);
+    } catch (e) {
+      failed = noticeText(e);
+    }
+  }
+  if (caps?.includes("immersive")) return immersiveScreen(tab, page, failed, { device, insets });
   return {
     type: "Scaffold",
     appBar: {
@@ -456,7 +517,7 @@ export async function screen({ state, caps, device, insets }) {
       actions: [{ type: "IconButton", icon: "search", labelText: "Buscar en Doramasia", onPressed: { go: { search: { q: "" } } } }],
       bottom: { type: "TabBar", key: "tabs", value: tab, onChanged: "tab", divider: false, tabs: TABS.map((t) => ({ value: t.id, label: t.label })) },
     },
-    body: { type: "SingleChildScrollView", key: "cuerpo-" + tab, padding: 16, gap: 24, children: state.failed ? FAILED : page ? pageNodes(tab, page) : SKELETON },
+    body: { type: "SingleChildScrollView", key: "cuerpo-" + tab, padding: 16, gap: 24, children: failed ? failedNodes(failed) : page ? pageNodes(tab, page) : SKELETON },
   };
 }
 
@@ -467,8 +528,7 @@ export async function screenEvent({ name, arg, value, state }) {
     await loadPage(tab);
     return { state: { tab, failed: null } };
   } catch (e) {
-    log("pantalla", tab, "fallo:", e.code || "", e.message);
-    return { state: { tab, failed: true } };
+    return { state: { tab, failed: noticeText(e) } };
   }
 }
 
@@ -483,24 +543,24 @@ const SHADE_TOP = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAABACAYAAAB
 const SHADE_BOTTOM = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAABACAYAAABFhNo8AAACbklEQVR42u3YkVaEAQCE0ZUg+SVIkiBJgiQJkiBZCZIkSJIgSYIkCVaSIEmClSRIgiQJkiRIkiBJgqDOvMacO+fceYhvNAzDCAAAAADolJsBAAAAADolAM4CAAAAAJ0SAM3MzMzMzMzMzKx0CYBzAAAAAECnBMB5AAAAAKBTAuACAAAAANApAXARAAAAAOiUALgEAAAAAHRKAFwGAAAAADolAK4AAAAAAJ0SAFcBAAAAgE4JgGsAAAAAQKcEwHUAAAAAoFMC4AYAAAAA0CkBcBMAAAAA6JQAuAUAAAAAdEoAHAMAAAAAnRIAtwEAAACATgmAOwAAAABApwTAXQAAAACgUwLgHgAAAADQKQFwHwAAAADolAB4AAAAAAB0SgA8BAAAAAA6JQAeAQAAAACdEgCPAQAAAIBOCYAnAAAAAECnBMBTAAAAAKBTAuAZAAAAANApAfAcAAAAAOiUADgBAAAAADolAF4AAAAAAJ0SAC8BAAAAgE4JgFcAAAAAQKcEwGsAAAAAoFMC4A0AAAAA0CkBcAoAAAAAdEoAvAUAAAAAOiUA3gEAAAAAnRIA7wEAAACATgmADwAAAABApwTARwAAAACgUwLgEwAAAADQKQHwGQAAAADolAD4AgAAAAB0SgB8BQAAAAA6JQC+AQAAAACdEgDfAQAAAIBOCYAfAAAAAECnBMBPAAAAAKBTAuAXAAAAANApAfAbAAAAAOiUAPgDAAAAAHRKAPwFAAAAADolAP4BAAAAAJ0EQAAAAAAQAAEAAAAAARAAAAAAEAABAAAAAAEQAAAAABAAAQAAAAABEAAAAAAEQAAAAACgyT/ZkWCZj69QswAAAABJRU5ErkJggg==";
 
 // ---------- categorias ----------
-export async function categories() {
+export const categories = guarded(async () => {
   return [
     ...SECTIONS.map(([id, title]) => ({ id, title, ref: id })),
     { id: "emision", title: "En emisión", ref: "emision" },
     ...GENRES.map(([slug, title]) => ({ id: "genero-" + slug, title, ref: "doramas:" + slug })),
   ];
-}
+});
 
 // ---------- browse ----------
-export async function browse(ref, cursor) {
+export const browse = guarded(async (ref, cursor) => {
   const [section, genre] = ref.split(":");
   if (!(section === "emision" || SECTIONS.some(([id]) => id === section)) || (genre && !GENRES.some(([g]) => g === genre))) {
-    throw kino.error("not_found", "seccion desconocida");
+    throw failure("gone", "seccion desconocida: " + ref);
   }
   const page = Number(cursor) || 1;
   const { items, more } = await listPage(ref, page);
   return { items, next: more ? String(page + 1) : undefined };
-}
+});
 
 // ---------- fichas ----------
 // Ficha de un titulo a partir de su item, con las imagenes mas grandes.
@@ -512,14 +572,14 @@ function infoOf(d) {
 async function movieDetail(ref) {
   const slug = ref.slice("peliculas/".length);
   const { movie } = await api(`query($slug: String!) { movie: detailMovie(filter: { slug: $slug }) { ${MOVIE_FIELDS} } }`, { slug });
-  if (!movie) throw kino.error("not_found", "no existe la pelicula " + slug);
+  if (!movie) throw failure("gone", "no existe la pelicula " + slug);
   return movie;
 }
 
 // Kino la llama al abrir una pelicula (una serie ya trae su ficha en episodes).
-export async function details(ref) {
+export const details = guarded(async (ref) => {
   return ref.startsWith("peliculas/") ? infoOf(await movieDetail(ref)) : null;
-}
+});
 
 // ---------- episodes ----------
 function episodeOf(e) {
@@ -547,11 +607,11 @@ async function seasonEpisodes(serieId, season) {
   return list.filter((e) => e.count_links).map(episodeOf);
 }
 
-export async function episodes(ref) {
+export const episodes = guarded(async (ref) => {
   // Las variedades llevan su seccion en el ref ("variedades/slug"); un dorama es solo el slug.
   const slug = ref.slice(ref.indexOf("/") + 1);
   const { serie } = await api(`query($slug: String!) { serie: detailDorama(filter: { slug: $slug }) { ${DORAMA_FIELDS} } }`, { slug });
-  if (!serie) throw kino.error("not_found", "no existe la serie " + slug);
+  if (!serie) throw failure("gone", "no existe la serie " + slug);
   const seasons = [...new Set((serie.seasons || []).map((x) => x.season_number))];
   const lists = await Promise.all((seasons.length ? seasons : [1]).map((n) => seasonEpisodes(serie._id, n)));
   const { runtimeMinutes, ...info } = infoOf(serie);
@@ -559,7 +619,7 @@ export async function episodes(ref) {
     series: { ...info, id: slug },
     episodes: lists.flat().sort((a, b) => a.season - b.season || a.number - b.number),
   };
-}
+});
 
 // ---------- resolve ----------
 // Servidores que sabemos reproducir, el mejor primero. primeload.co trae el video en su HTML; los
@@ -648,22 +708,31 @@ async function movieServers(ref) {
   const found = new Map();
   addLinks(found, await movieLinks(ref, movie._id));
   if (!found.size) {
-    throw kino.error("not_found", "pelicula sin enlaces: " + ref, { userMessage: "Esta película todavía no está disponible en Doramasia." });
+    throw failure("noMovie", "pelicula sin enlaces: " + ref);
   }
   return found;
 }
 
-export async function resolve(ref) {
+export const resolve = guarded(async (ref) => {
   // Copia alternativa que Kino pide despues: "<titulo>|<url del servidor>".
   const bar = ref.indexOf("|");
-  if (bar !== -1) return resolveServer(ref.slice(bar + 1));
+  if (bar !== -1) {
+    try {
+      return await resolveServer(ref.slice(bar + 1));
+    } catch (e) {
+      throw failure(videoNotice(e), `copia: ${e.code} ${e.message}`);
+    }
+  }
 
   const found = await (ref.startsWith("peliculas/") ? movieServers(ref) : episodeServers(ref));
-  if (!found.size) throw kino.error("not_found", "El capitulo no tiene enlaces de video");
+  if (!found.size) throw failure("noEpisode", "capitulo sin enlaces: " + ref);
 
   const servers = [...found.values()].filter((s) => SERVERS.includes(s.host))
     .sort((a, b) => b.spanish - a.spanish || SERVERS.indexOf(a.host) - SERVERS.indexOf(b.host));
+  const hosts = [...new Set([...found.values()].map((s) => s.host))].join(", ");
+  if (!servers.length) throw failure("unsupported", "sin servidor compatible: " + hosts);
   let captures = 0;
+  let notice = "deleted";
   for (const [i, { url, host }] of servers.entries()) {
     if (captures >= MAX_CAPTURES && host !== FETCH_HOST) break;
     try {
@@ -678,16 +747,15 @@ export async function resolve(ref) {
       };
     } catch (e) {
       log(host, "fallo:", e.code, e.message);
+      // Si hay varios motivos se cuenta el mas util: permiso, servidor caido y, solo si fueron todos, borrado.
+      if (notice !== "browser" && e.code !== "not_found") notice = videoNotice(e);
       if (host !== FETCH_HOST && e.code !== "not_found") captures++;
       // Sin navegador oculto (o sin su permiso) solo queda el servidor que se lee con fetch.
       if (e.code === "browser_unavailable" || e.code === "not_allowed") captures = MAX_CAPTURES;
     }
   }
-  const hosts = [...new Set([...found.values()].map((s) => s.host))].join(", ");
-  throw kino.error("unavailable", "Ningun servidor dio video: " + hosts, {
-    userMessage: "Los servidores disponibles ahora no funcionan. Prueba de nuevo en unos minutos.",
-  });
-}
+  throw failure(notice, "ningun servidor dio video: " + hosts);
+});
 
 // El enlace es https://embedshortener.co/e/<JWT>: su payload trae en base64 la URL real del servidor.
 function decodeVideoLink(link) {
