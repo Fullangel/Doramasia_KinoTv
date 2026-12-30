@@ -36,7 +36,8 @@
     "episodes",
     "resolve",
     "screen",
-    "progress"
+    "progress",
+    "library"
   ],
   "section": {
     "label": "Doramasia"

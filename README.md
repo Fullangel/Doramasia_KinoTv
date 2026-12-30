@@ -46,6 +46,7 @@ Kino busca las versiones nuevas por su cuenta. Si una pide permisos adicionales,
 | --- | --- |
 | Abrir páginas web ocultas | Algunos servidores arman la dirección del video con sus propios scripts, y hay que abrir su página para obtenerla. |
 | Reproducir video desde cualquier servidor | Los servidores cambian con frecuencia el dominio desde el que entregan el video. |
+| Leer lo que has visto en Kino | Mostrar en **Seguir viendo** el capítulo y el avance exactos, aunque salgas sin pausar. El plugin no envía ese historial a ningún sitio. |
 
 ## Problemas conocidos
 

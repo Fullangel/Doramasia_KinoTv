@@ -118,6 +118,8 @@ async function api(query, variables) {
   // Con el servidor caido o una conexion rechazada llega una pagina HTML, no JSON.
   if (r.status === 403 || r.status === 429 || r.status >= 500) throw statusFailure(r.status, "catalogo");
   const answer = JSON.parse(await r.text());
+  // Al limitar las consultas responde 200 y deja el dato en null, como si el titulo no existiera.
+  if (answer.errors?.some((e) => /throttl|too many/i.test(e.message))) throw failure("crowded", "catalogo: demasiadas consultas");
   if (!answer.data) throw failure("unreadable", `catalogo respondio ${r.status}: ${answer.errors?.[0]?.message}`);
   return answer.data;
 }
@@ -693,67 +695,168 @@ function tvScreen(tab, rows, failed, caps) {
 }
 
 // ---------- seguir viendo ----------
-// Kino ya recuerda el minuto exacto y lo retoma al abrir el titulo; aqui solo se guarda lo que dibuja la fila.
-// Avisa al empezar, pausar y terminar: si alguien sale sin pausar, la fila muestra el capitulo sin el avance.
+// Que titulos se han reproducido lo anota `resolve` en `kino.progress`; por donde va cada uno lo dice el
+// historial de Kino, que se guarda tambien al salir sin pausar. Sin ese permiso queda lo que avise `playerEvent`.
 const canKeepPlace = () => typeof kino.progress === "object" && kino.progress !== null;
 // `kino.progress` solo admite letras, numeros y . _ ~ - en el id.
 const placeId = (ref) => ref.replace("/", "~").replace(/[^A-Za-z0-9._~-]/g, "").slice(0, 128);
-// "<nombre>-1x11" es el capitulo 11. Ese nombre casi siempre es el de la serie; si no, `episodes` guarda cual es.
+// "<nombre>-1x11" es el capitulo 11. Ese nombre casi siempre es el de la serie; si no, `rememberSerie` guarda cual es.
 const serieOf = (chapterRef) => chapterRef.replace(/-\d+x\d+$/, "");
 function serieRef(chapterRef) {
   const name = serieOf(chapterRef);
   return kino.storage.get("serie:" + name) || name.replace(/[^A-Za-z0-9._~-]/g, "");
 }
+function rememberSerie(name, ref) {
+  try {
+    if (name !== ref.slice(ref.indexOf("/") + 1)) kino.storage.set("serie:" + name, ref);
+  } catch { /* almacen lleno: "Seguir viendo" usa el nombre del capitulo */ }
+}
 const FINISHED = 0.93;
+
+// Ficha de lo reproducido: asi la fila no depende de que Doramasia responda.
+const CARD_TTL = 90 * 24 * 60 * 60 * 1000;
+function keepCard(ref) {
+  const item = looked.get(ref);
+  if (!item) return;
+  try {
+    kino.storage.set("ficha:" + ref, JSON.stringify({ ...item, overview: item.overview && shorten(item.overview, 300) }), { ttlMs: CARD_TTL });
+  } catch { /* almacen lleno: se vuelve a pedir */ }
+}
+function readCard(ref) {
+  try {
+    const kept = !looked.get(ref) && kino.storage.get("ficha:" + ref);
+    if (kept) looked.set(ref, JSON.parse(kept));
+  } catch { /* ficha ilegible: se vuelve a pedir */ }
+}
 
 function chapterName(season, number) {
   return season > 1 ? `T${season} · Cap. ${number}` : `Capítulo ${number}`;
 }
 
-async function keepPlace(type, { kind, ref, season = 1, episode, positionMs, durationMs }) {
-  const movie = kind === "movie";
-  const titleRef = movie ? ref : serieRef(ref);
+function placeLabel({ season, episode, minutes }, fraction) {
+  const left = minutes && fraction > 0 ? Math.max(1, Math.round((1 - fraction) * minutes)) + " min" : "";
+  if (!episode) return left ? "Quedan " + left : "Empezada";
+  return chapterName(season, episode) + (left && " · quedan " + left);
+}
+
+// `titleRef` es la serie o la pelicula; una pelicula no lleva `episode`.
+async function keepPlace(type, { titleRef, season, episode, positionMs, durationMs, name }) {
   const id = placeId(titleRef);
-  const chapter = movie ? "" : chapterName(season, episode);
-  const place = { ref: titleRef, season, episode, at: Date.now() };
+  keepCard(titleRef);
+  const kept = await kino.progress.get(id);
+  const minutes = durationMs > 0 ? Math.round(durationMs / 60000) : kept?.resume?.minutes;
+  const place = { ref: titleRef, season, episode, minutes, name: name || kept?.resume?.name, at: Date.now() };
   const fraction = durationMs > 0 && positionMs >= 0 ? Math.min(1, positionMs / durationMs) : 0;
   if (type === "ended" || fraction >= FINISHED) {
-    const next = movie ? null : (await episodes(titleRef)).episodes.find((e) => e.season > season || (e.season === season && e.number > episode));
+    const next = episode && (await episodes(titleRef)).episodes.find((e) => e.season > season || (e.season === season && e.number > episode));
     if (!next) return kino.progress.set({ id, fraction: 1, done: true, resume: place });
-    return kino.progress.set({ id, fraction: 0, done: false, label: "Sigue: " + chapterName(next.season, next.number), resume: { ...place, season: next.season, episode: next.number } });
+    // `after` es el capitulo que termino: el historial de Kino lo seguira dando hasta que se abra el siguiente.
+    return kino.progress.set({ id, fraction: 0, done: false, label: "Sigue: " + chapterName(next.season, next.number), resume: { ...place, season: next.season, episode: next.number, after: `${season}x${episode}` } });
   }
-  if (type === "started") {
-    // Kino puede avisar antes de saltar al punto guardado: no se pisa el avance del mismo capitulo.
-    const kept = await kino.progress.get(id);
-    if (kept && !kept.done && kept.fraction > 0 && kept.resume?.season === season && kept.resume?.episode === episode) {
-      return kino.progress.set({ id, fraction: kept.fraction, done: false, label: kept.label, resume: place });
-    }
+  // Al empezar aun no se ha saltado al punto guardado: no se pisa el avance del mismo capitulo.
+  const same = type === "started" && kept && !kept.done && kept.fraction > 0 && kept.resume?.season === season && kept.resume?.episode === episode;
+  const seen = same ? kept.fraction : fraction;
+  return kino.progress.set({ id, fraction: seen, done: false, label: placeLabel(place, seen), resume: place });
+}
+
+// Nunca impide reproducir: si falla, solo queda en el registro.
+async function tryKeepPlace(type, ref, more) {
+  if (!canKeepPlace()) return;
+  try {
+    const chapter = ref.match(/-(\d+)x(\d+)$/);
+    const movie = ref.startsWith("peliculas/");
+    await keepPlace(type, { titleRef: movie ? ref : serieRef(ref), ...(!movie && chapter ? { season: Number(chapter[1]), episode: Number(chapter[2]) } : {}), ...more });
+    log("seguir viendo:", type, ref);
+  } catch (e) {
+    log("seguir viendo:", type, ref, e.code || "", e.message);
   }
-  const left = fraction > 0 ? Math.max(1, Math.round((durationMs - positionMs) / 60000)) + " min" : "";
-  const label = [chapter, left && (movie ? "Quedan " : "quedan ") + left].filter(Boolean).join(" · ") || "Empezada";
-  return kino.progress.set({ id, fraction, done: false, label, resume: place });
 }
 
 export async function playerEvent(event, context) {
-  if (!canKeepPlace() || !["started", "paused", "ended"].includes(event?.type) || !context?.ref) return null;
+  if (!["started", "paused", "ended"].includes(event?.type) || !context?.ref) return null;
   if (context.kind !== "movie" && context.kind !== "episode") return null;
-  try {
-    await keepPlace(event.type, context);
-  } catch (e) {
-    log("seguir viendo:", e.code || "", e.message);
-  }
+  const { ref, title, positionMs, durationMs } = context;
+  await tryKeepPlace(event.type, ref, { positionMs, durationMs, name: text(title) });
   return null;
+}
+
+// El historial admite 30 consultas por minuto y la pantalla se dibuja varias veces seguidas.
+let history = { at: 0, list: [] };
+async function kinoHistory() {
+  if (typeof kino.library !== "object" || kino.library === null) return [];
+  if (Date.now() - history.at < 3000) return history.list;
+  try {
+    history = { at: Date.now(), list: await kino.library.watched({ limit: 100 }) };
+  } catch (e) {
+    // Sin el permiso queda vacio; si solo se pidio demasiado seguido, vale lo ultimo.
+    history = { at: Date.now(), list: e.code === "rate_limited" ? history.list : [] };
+    log("historial de Kino:", e.code || "", e.message);
+  }
+  return history.list;
+}
+
+const plainName = (name) => String(name || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const DAY = 24 * 60 * 60 * 1000;
+
+// El historial no dice de que plugin es cada titulo ni su ref: se empareja por el nombre.
+function matchHistory(places, list) {
+  const matches = new Map();
+  const used = new Set();
+  for (const p of places) {
+    const item = looked.get(p.resume.ref);
+    const kind = p.resume.ref.startsWith("peliculas/") ? "movie" : "series";
+    const names = [kino.storage.get("historial:" + p.id), p.resume.name, item?.title, item?.originalTitle].map(plainName).filter(Boolean);
+    const entry = list.find((e) => e.kind === kind && !used.has(e) && names.includes(plainName(e.title)) && !(kind === "movie" && e.year && item?.year && Math.abs(e.year - item.year) > 1));
+    if (entry) {
+      used.add(entry);
+      matches.set(p.id, entry);
+    }
+  }
+  // Kino puede mostrar otro nombre. Lo ultimo que se reprodujo en Kino es lo ultimo que se anoto aqui
+  // si coinciden el dia y el capitulo: entonces se recuerda ese nombre.
+  const [last] = places;
+  const [entry] = list;
+  if (last && entry && !matches.has(last.id) && !used.has(entry) && last.resume.episode && entry.kind === "series"
+    && entry.season === last.resume.season && entry.episode === last.resume.episode
+    && entry.watchedAtMs === Math.floor(last.resume.at / DAY) * DAY) {
+    matches.set(last.id, entry);
+    try {
+      kino.storage.set("historial:" + last.id, entry.title);
+    } catch { /* almacen lleno: se vuelve a emparejar la proxima vez */ }
+  }
+  return matches;
+}
+
+// Pone en un titulo anotado el capitulo y el avance que tiene Kino.
+async function withHistory(p, entry) {
+  if (!entry || !(entry.progress >= 0)) return p;
+  const { resume } = p;
+  const season = resume.episode ? entry.season ?? resume.season : undefined;
+  const episode = resume.episode ? entry.episode ?? resume.episode : undefined;
+  if (entry.progress >= FINISHED) {
+    if (resume.after === `${season}x${episode}`) return p;
+    await keepPlace("ended", { titleRef: resume.ref, season, episode });
+    return await kino.progress.get(p.id) || p;
+  }
+  return { ...p, fraction: entry.progress, label: placeLabel({ season, episode, minutes: resume.minutes }, entry.progress) };
 }
 
 async function shelfRow() {
   if (!canKeepPlace()) return [];
   try {
     const places = (await kino.progress.list({ limit: 100 })).filter((p) => !p.done && typeof p.resume?.ref === "string").slice(0, ROW_CARDS);
-    await lookUp(places.map((p) => p.resume.ref));
-    const items = places.map((p) => {
+    if (!places.length) return [];
+    for (const p of places) readCard(p.resume.ref);
+    const [list] = await Promise.all([kinoHistory(), lookUp(places.map((p) => p.resume.ref))]);
+    const matches = matchHistory(places, list);
+    const current = await Promise.all(places.map((p) => withHistory(p, matches.get(p.id)).catch(() => p)));
+    const items = current.filter((p) => !p.done).map((p) => {
       const item = looked.get(p.resume.ref);
-      return item && (item.backdrop || item.poster) ? { ...item, note: p.label, fraction: p.fraction } : null;
+      if (item && (item.backdrop || item.poster)) return { ...item, note: p.label, fraction: p.fraction };
+      log("seguir viendo: sin ficha", p.resume.ref);
+      return null;
     }).filter(Boolean);
+    log(`seguir viendo: ${items.length} titulos, ${matches.size} con historial de Kino (${list.length} vistos)`);
     return withItems([{ id: "seguir", title: "Seguir viendo", items }]);
   } catch (e) {
     log("seguir viendo:", e.code || "", e.message);
@@ -813,7 +916,10 @@ export async function screenEvent({ name, arg, value, state, device, caps }) {
     }
   }
   // De vuelta del reproductor: se dibuja otra vez para poner al dia "Seguir viendo".
-  if (name === "show") return { state: { shown: Date.now() } };
+  if (name === "show") {
+    history.at = 0;
+    return { state: { shown: Date.now() } };
+  }
   if (!["open", "tab", "retry"].includes(name)) return null;
   const tab = tabOf(name === "tab" ? value || arg : state.tab);
   try {
@@ -885,6 +991,7 @@ async function movieDetail(ref) {
   const slug = ref.slice("peliculas/".length);
   const { movie } = await api(`query($slug: String!) { movie: detailMovie(filter: { slug: $slug }) { ${MOVIE_FIELDS} } }`, { slug });
   if (!movie) throw failure("gone", "no existe la pelicula " + slug);
+  looked.set(ref, itemOf(movie));
   return movie;
 }
 
@@ -924,13 +1031,12 @@ export const episodes = guarded(async (ref) => {
   const slug = ref.slice(ref.indexOf("/") + 1);
   const { serie } = await api(`query($slug: String!) { serie: detailDorama(filter: { slug: $slug }) { ${DORAMA_FIELDS} } }`, { slug });
   if (!serie) throw failure("gone", "no existe la serie " + slug);
+  for (const key of [ref, slug]) looked.set(key, itemOf(serie));
   const seasons = [...new Set((serie.seasons || []).map((x) => x.season_number))];
   const lists = await Promise.all((seasons.length ? seasons : [1]).map((n) => seasonEpisodes(serie._id, n)));
   const chapters = lists.flat().sort((a, b) => a.season - b.season || a.number - b.number);
   if (!chapters.length) throw failure(isSoon(itemOf(serie)) ? "soonSeries" : "noChapters", "serie sin capitulos: " + slug);
-  try {
-    for (const name of new Set(chapters.map((e) => serieOf(e.ref)))) if (name !== slug) kino.storage.set("serie:" + name, ref);
-  } catch { /* almacen lleno: "Seguir viendo" usa el nombre del capitulo */ }
+  for (const name of new Set(chapters.map((e) => serieOf(e.ref)))) rememberSerie(name, ref);
   const { runtimeMinutes, ...info } = infoOf(serie);
   return {
     series: { ...info, id: slug },
@@ -1053,7 +1159,11 @@ async function episodeServers(ref) {
     const pages = await Promise.allSettled([1, 2, 3].map(() => getHtml(`${BASE}/capitulos/${ref}`)));
     if (!found.size && pages.every((p) => p.status === "rejected")) throw pages[0].reason;
     for (const page of pages) {
-      if (page.status === "fulfilled") addLinks(found, arraysOf(flightOf(page.value), "initialLinks")[0]);
+      if (page.status !== "fulfilled") continue;
+      const flight = flightOf(page.value);
+      addLinks(found, arraysOf(flight, "initialLinks")[0]);
+      const serie = flight.match(/"serie_slug":"([^"]+)"/)?.[1];
+      if (serie && !kino.storage.get("serie:" + serieOf(ref))) rememberSerie(serieOf(ref), serie);
     }
     if (!found.size || [...found.values()].some((s) => SERVERS.includes(s.host))) break;
   }
@@ -1107,6 +1217,7 @@ export const resolve = guarded(async (ref) => {
     try {
       const stream = await resolveServer(url, pages.get(url));
       noteServer(host, true);
+      await tryKeepPlace("started", ref);
       return {
         ...stream,
         label: host,
