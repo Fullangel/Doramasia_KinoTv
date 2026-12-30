@@ -18,6 +18,7 @@
 ## Qué incluye
 
 - **Portada propia** con destacados y pestañas de Inicio, Doramas, Películas y Variedades.
+- **En la TV**, el fondo, el título y la sinopsis cambian con la tarjeta seleccionada, con filas de "Seguir viendo" y Top 10.
 - **Filas en el Inicio de Kino** con los últimos episodios y estrenos.
 - **Buscador** de series y películas.
 - **Categorías** por género y títulos en emisión.
