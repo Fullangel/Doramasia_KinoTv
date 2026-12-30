@@ -615,10 +615,11 @@ export const episodes = guarded(async (ref) => {
 });
 
 // ---------- resolve ----------
-// Servidores que sabemos reproducir, el mejor primero. Todos arman el video con sus scripts y hay
-// que abrirlos en el navegador oculto. Fuera de la lista:
-// bysefujedu.com (captcha) y do7go.com (verificacion de Cloudflare), que Kino no puede pasar.
-const SERVERS = ["voe.sx", "primeload.co", "callistanise.com", "uqload.vc", "streamtape.com", "m1xdrop.bz", "ghbrisk.com"];
+// Servidores que sabemos reproducir, el mejor primero. Si el video no esta en su HTML hay que
+// abrirlos en el navegador oculto. Fuera de la lista:
+// bysefujedu.com (captcha), do7go.com (verificacion de Cloudflare) y primeload.co, que da por WebSocket
+// un permiso para cada trozo de video: fuera de su pagina responde 403.
+const SERVERS = ["voe.sx", "callistanise.com", "uqload.vc", "streamtape.com", "m1xdrop.bz", "ghbrisk.com"];
 const SPANISH = ["13109", "38"];
 // La extension va en la ruta: los pixeles de estadisticas llevan la URL del video en su query.
 const VIDEO_REQUEST = "^[^?#]+(\\.m3u8|\\.mpd|\\.mp4|/master\\.txt)|/get_video\\?";
@@ -641,20 +642,44 @@ function mimeOf(url) {
 const DELETED = /no longer available|has been deleted|can't find the (?:file|video)/i;
 
 // Un archivo borrado se nota en un segundo; en el navegador oculto agotaria los 18 s.
-async function assertAlive(url) {
-  let r;
+async function readServer(url) {
+  let r, html;
   try {
     r = await kino.fetch(url, { timeoutMs: 5000 });
-  } catch { return; /* que decida el navegador */ }
-  if (r.status === 404 || r.status === 410 || DELETED.test(await r.text())) throw kino.error("not_found", "archivo borrado");
+    html = await r.text();
+  } catch { return ""; /* que decida el navegador */ }
+  if (r.status === 404 || r.status === 410 || DELETED.test(html)) throw kino.error("not_found", "archivo borrado");
+  return html;
+}
+
+// Estos traen el video en su HTML, dentro de un script comprimido con "packer":
+// eval(function(p,a,c,k,e,d){...}('codigo',base,total,'palabras'.split('|'))).
+// m1xdrop tambien, pero su enlace solo vale para el navegador que abrio la pagina.
+const IN_HTML = ["uqload.vc", "ghbrisk.com"];
+
+function unpack(html) {
+  const [, code, base, , words] = /\}\('(.*)',\s*(\d+),\s*(\d+),\s*'(.*?)'\.split\('\|'\)/s.exec(html) || [];
+  if (!code) return "";
+  const table = words.split("|");
+  const digit = (c) => (c >= "a" ? c.charCodeAt(0) - 87 : c >= "A" ? c.charCodeAt(0) - 29 : Number(c));
+  return code.replace(/\b[0-9a-zA-Z]+\b/g, (w) => table[[...w].reduce((n, c) => n * base + digit(c), 0)] || w);
+}
+
+// Videos escritos en la pagina del servidor. Las rutas relativas se dejan fuera: las de ghbrisk
+// llevan a trozos disfrazados de imagen.
+function videosIn(html, url) {
+  const isVideo = new RegExp(VIDEO_REQUEST, "i");
+  const links = [...unpack(html).matchAll(/["'](?:https:)?(\/\/[^"'\s\\]+)/g)].map((m) => "https:" + m[1]);
+  return links.filter((link) => isVideo.test(link)).map((link) => ({ url: link, headers: { Referer: new URL(url).origin + "/" } }));
 }
 
 // Stream de un servidor; lanza si no da video.
 async function resolveServer(url) {
-  await assertAlive(url);
-  const page = await kino.browser.capture(url, { match: VIDEO_REQUEST, timeoutMs: 18000 });
+  const html = await readServer(url);
+  let media = IN_HTML.includes(new URL(url).host) ? videosIn(html, url) : [];
+  if (!media.length) media = (await kino.browser.capture(url, { match: VIDEO_REQUEST, timeoutMs: 18000 })).media;
   // Sin los headers de la pagina (Referer, cookies) varios servidores responden 403.
-  const copies = new Map(page.media.map((m) => [m.url, { url: m.url, mime: mimeOf(m.url), headers: m.headers }]));
+  const copies = new Map(media.map((m) => [m.url, { url: m.url, mime: mimeOf(m.url), headers: m.headers }]));
   if (!copies.size) throw kino.error("unavailable", "la pagina no pidio video");
   // ghbrisk pide el mismo video como master.txt y .m3u8, y el primero a veces ya no existe.
   const [first, ...rest] = [...copies.values()].sort((a, b) => /\/master\.txt/.test(a.url) - /\/master\.txt/.test(b.url));
@@ -735,9 +760,9 @@ export const resolve = guarded(async (ref) => {
       log(host, "fallo:", e.code, e.message);
       // Si hay varios motivos se cuenta el mas util: permiso, servidor caido y, solo si fueron todos, borrado.
       if (notice !== "browser" && e.code !== "not_found") notice = videoNotice(e);
+      // Sin navegador oculto (o sin su permiso) aun sirven los que traen el video en su HTML.
+      if (e.code === "browser_unavailable" || e.code === "not_allowed") continue;
       if (e.code !== "not_found") captures++;
-      // Sin navegador oculto (o sin su permiso) no se puede con ninguno.
-      if (e.code === "browser_unavailable" || e.code === "not_allowed") break;
       // Un archivo borrado o el navegador ocupado no dicen nada del servidor.
       if (e.code !== "not_found" && e.code !== "busy") noteServer(host, false);
     }
