@@ -684,17 +684,30 @@ function videosIn(html, url) {
   return links.filter((link) => isVideo.test(link)).map((link) => ({ url: link, headers: { Referer: new URL(url).origin + "/" } }));
 }
 
-// Stream de un servidor; lanza si no da video.
-async function resolveServer(url) {
-  const html = await readServer(url);
+// La mitad de los videos de ghbrisk estan en maquinas que no contestan, y Kino no cambia de copia
+// cuando falla la conexion: se comprueba antes de entregarlos.
+const CHECKED = /^https:\/\/[^/]+\.premilkyway\.com\//;
+async function answers({ url, headers }) {
+  if (!CHECKED.test(url)) return true;
+  try {
+    return (await kino.fetch(url, { timeoutMs: 5000, headers })).ok;
+  } catch { return false; }
+}
+
+// Stream de un servidor; lanza si no da video. `page` es su HTML, si ya se estaba leyendo.
+async function resolveServer(url, page = readServer(url)) {
+  const html = await page;
   const host = new URL(url).host;
   let media = host === "ok.ru" && html ? okVideo(html) : IN_HTML.includes(host) ? videosIn(html, url) : [];
   if (!media.length) media = (await kino.browser.capture(url, { match: VIDEO_REQUEST, timeoutMs: 18000 })).media;
   // Sin los headers de la pagina (Referer, cookies) varios servidores responden 403.
   const copies = new Map(media.map((m) => [m.url, { url: m.url, mime: mimeOf(m.url), headers: m.headers }]));
   if (!copies.size) throw kino.error("unavailable", "la pagina no pidio video");
+  const alive = await Promise.all([...copies.values()].map(answers));
+  const working = [...copies.values()].filter((_, i) => alive[i]);
+  if (!working.length) throw kino.error("network", "el servidor del video no contesta");
   // ghbrisk pide el mismo video como master.txt y .m3u8, y el primero a veces ya no existe.
-  const [first, ...rest] = [...copies.values()].sort((a, b) => /\/master\.txt/.test(a.url) - /\/master\.txt/.test(b.url));
+  const [first, ...rest] = working.sort((a, b) => /\/master\.txt/.test(a.url) - /\/master\.txt/.test(b.url));
   return { ...first, alternatives: rest };
 }
 
@@ -760,19 +773,23 @@ export const resolve = guarded(async (ref) => {
     .sort((a, b) => b.spanish - a.spanish || serverRank(a.host) - serverRank(b.host) || SERVERS.indexOf(a.host) - SERVERS.indexOf(b.host));
   const hosts = [...new Set([...found.values()].map((s) => s.host))].join(", ");
   if (!servers.length) throw failure(isMovie ? "rotating" : "unsupported", "sin servidor compatible: " + hosts);
+  // Se leen todos a la vez para no ofrecer como copia un archivo borrado.
+  const pages = new Map(servers.map((s) => [s.url, readServer(s.url)]));
+  const deleted = new Set();
+  for (const [url, page] of pages) page.catch(() => deleted.add(url));
   let captures = 0;
   let notice = "deleted";
   for (const [i, { url, host }] of servers.entries()) {
     if (captures >= MAX_CAPTURES) break;
     try {
-      const stream = await resolveServer(url);
+      const stream = await resolveServer(url, pages.get(url));
       noteServer(host, true);
       return {
         ...stream,
         label: host,
         alternatives: [
           ...(stream.alternatives || []).map((copy) => ({ ...copy, label: host })),
-          ...servers.slice(i + 1).map((s) => ({ label: s.host, ref: `${ref}|${s.url}` })),
+          ...servers.slice(i + 1).filter((s) => !deleted.has(s.url)).map((s) => ({ label: s.host, ref: `${ref}|${s.url}` })),
         ].slice(0, 8),
       };
     } catch (e) {
