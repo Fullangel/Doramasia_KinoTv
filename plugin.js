@@ -22,6 +22,7 @@ const NOTICES = {
   noEpisode: ["not_found", "Este capítulo todavía no tiene video en Doramasia."],
   deleted: ["not_found", "El video fue borrado de los servidores. Prueba con otro título o vuelve más adelante."],
   unsupported: ["unavailable", "Este video solo está en servidores que el plugin todavía no puede reproducir."],
+  rotating: ["unavailable", "Ahora mismo no hay un servidor que funcione para esta película. Doramasia los va cambiando: prueba otra vez en un par de minutos."],
   browser: ["unavailable", "Para reproducir este video hace falta el navegador oculto. Revisa los permisos del plugin en Ajustes."],
   servers: ["unavailable", "Los servidores de video no respondieron. Vuelve a intentarlo en unos minutos."],
 };
@@ -619,7 +620,7 @@ export const episodes = guarded(async (ref) => {
 // abrirlos en el navegador oculto. Fuera de la lista:
 // bysefujedu.com (captcha), do7go.com (verificacion de Cloudflare) y primeload.co, que da por WebSocket
 // un permiso para cada trozo de video: fuera de su pagina responde 403.
-const SERVERS = ["voe.sx", "callistanise.com", "uqload.vc", "streamtape.com", "m1xdrop.bz", "ghbrisk.com"];
+const SERVERS = ["voe.sx", "callistanise.com", "uqload.vc", "ok.ru", "streamtape.com", "m1xdrop.bz", "ghbrisk.com"];
 const SPANISH = ["13109", "38"];
 // La extension va en la ruta: los pixeles de estadisticas llevan la URL del video en su query.
 const VIDEO_REQUEST = "^[^?#]+(\\.m3u8|\\.mpd|\\.mp4|/master\\.txt)|/get_video\\?";
@@ -641,11 +642,14 @@ function mimeOf(url) {
 
 const DELETED = /no longer available|has been deleted|can't find the (?:file|video)/i;
 
+// ok.ru solo acepta el enlace si lo pide el mismo User-Agent que leyo la pagina.
+const USER_AGENT = "Kino Doramasia";
+
 // Un archivo borrado se nota en un segundo; en el navegador oculto agotaria los 18 s.
 async function readServer(url) {
   let r, html;
   try {
-    r = await kino.fetch(url, { timeoutMs: 5000 });
+    r = await kino.fetch(url, { timeoutMs: 5000, headers: { "User-Agent": USER_AGENT } });
     html = await r.text();
   } catch { return ""; /* que decida el navegador */ }
   if (r.status === 404 || r.status === 410 || DELETED.test(html)) throw kino.error("not_found", "archivo borrado");
@@ -656,6 +660,13 @@ async function readServer(url) {
 // eval(function(p,a,c,k,e,d){...}('codigo',base,total,'palabras'.split('|'))).
 // m1xdrop tambien, pero su enlace solo vale para el navegador que abrio la pagina.
 const IN_HTML = ["uqload.vc", "ghbrisk.com"];
+
+// ok.ru lo trae en los datos de su reproductor, sin comprimir.
+function okVideo(html) {
+  const [, link] = /hlsManifestUrl\\?(?:"|&quot;):\\?(?:"|&quot;)(https:.+?)\\?(?:"|&quot;)/.exec(html) || [];
+  if (!link) throw kino.error("not_found", "ok.ru no da el video: borrado o privado");
+  return [{ url: link.replace(/\\+u0026/g, "&").replace(/&amp;/g, "&"), headers: { Referer: "https://ok.ru/", "User-Agent": USER_AGENT } }];
+}
 
 function unpack(html) {
   const [, code, base, , words] = /\}\('(.*)',\s*(\d+),\s*(\d+),\s*'(.*?)'\.split\('\|'\)/s.exec(html) || [];
@@ -676,7 +687,8 @@ function videosIn(html, url) {
 // Stream de un servidor; lanza si no da video.
 async function resolveServer(url) {
   const html = await readServer(url);
-  let media = IN_HTML.includes(new URL(url).host) ? videosIn(html, url) : [];
+  const host = new URL(url).host;
+  let media = host === "ok.ru" && html ? okVideo(html) : IN_HTML.includes(host) ? videosIn(html, url) : [];
   if (!media.length) media = (await kino.browser.capture(url, { match: VIDEO_REQUEST, timeoutMs: 18000 })).media;
   // Sin los headers de la pagina (Referer, cookies) varios servidores responden 403.
   const copies = new Map(media.map((m) => [m.url, { url: m.url, mime: mimeOf(m.url), headers: m.headers }]));
@@ -712,11 +724,17 @@ async function episodeServers(ref) {
   return found;
 }
 
-// En peliculas el sitio guarda su respuesta varios minutos: repetir la peticion no da mas servidores.
+// En peliculas el sitio da tres servidores y los cambia cada uno o dos minutos: se recuerdan un dia
+// los que ya salieron, para que cada intento tenga mas donde elegir.
+const LINKS_TTL = 24 * 60 * 60 * 1000;
 async function movieServers(ref) {
   const movie = await movieDetail(ref);
-  const found = new Map();
+  const key = "links:" + ref;
+  const found = new Map(JSON.parse(kino.storage.get(key) || "[]").map((s) => [s.url, s]));
   addLinks(found, await movieLinks(ref, movie._id));
+  try {
+    kino.storage.set(key, JSON.stringify([...found.values()]), { ttlMs: LINKS_TTL });
+  } catch { /* almacen lleno: solo se pierde la memoria */ }
   if (!found.size) {
     throw failure("noMovie", "pelicula sin enlaces: " + ref);
   }
@@ -734,13 +752,14 @@ export const resolve = guarded(async (ref) => {
     }
   }
 
-  const found = await (ref.startsWith("peliculas/") ? movieServers(ref) : episodeServers(ref));
+  const isMovie = ref.startsWith("peliculas/");
+  const found = await (isMovie ? movieServers(ref) : episodeServers(ref));
   if (!found.size) throw failure("noEpisode", "capitulo sin enlaces: " + ref);
 
   const servers = [...found.values()].filter((s) => SERVERS.includes(s.host))
     .sort((a, b) => b.spanish - a.spanish || serverRank(a.host) - serverRank(b.host) || SERVERS.indexOf(a.host) - SERVERS.indexOf(b.host));
   const hosts = [...new Set([...found.values()].map((s) => s.host))].join(", ");
-  if (!servers.length) throw failure("unsupported", "sin servidor compatible: " + hosts);
+  if (!servers.length) throw failure(isMovie ? "rotating" : "unsupported", "sin servidor compatible: " + hosts);
   let captures = 0;
   let notice = "deleted";
   for (const [i, { url, host }] of servers.entries()) {
@@ -767,7 +786,7 @@ export const resolve = guarded(async (ref) => {
       if (e.code !== "not_found" && e.code !== "busy") noteServer(host, false);
     }
   }
-  throw failure(notice, "ningun servidor dio video: " + hosts);
+  throw failure(isMovie && notice !== "browser" ? "rotating" : notice, "ningun servidor dio video: " + hosts);
 });
 
 // El enlace es https://embedshortener.co/e/<JWT>: su payload trae en base64 la URL real del servidor.
