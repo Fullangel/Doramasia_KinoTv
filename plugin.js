@@ -804,6 +804,15 @@ function rememberSerie(name, ref) {
     if (name !== ref.slice(ref.indexOf("/") + 1)) kino.storage.set("serie:" + name, ref);
   } catch { /* almacen lleno: "Seguir viendo" usa el nombre del capitulo */ }
 }
+// En el celular `playerEvent` no recibe nuestro ref sino el de Kino: "plg1:doramasia:<JSON en base64>", con el nuestro en `r`.
+function ownRef(ref) {
+  if (!ref.startsWith("plg1:")) return ref;
+  try {
+    return JSON.parse(atob(ref.slice(ref.lastIndexOf(":") + 1).replace(/-/g, "+").replace(/_/g, "/"))).r || null;
+  } catch { return null; }
+}
+// Hasta la 1.6.0 ese ref se guardaba tal cual, sin los dos puntos: esas entradas no son de ningun titulo.
+const isPlace = (p) => typeof p.resume?.ref === "string" && !p.resume.ref.startsWith("plg1");
 const FINISHED = 0.93;
 
 // Ficha de lo reproducido: asi la fila no depende de que Doramasia responda.
@@ -868,7 +877,9 @@ async function tryKeepPlace(type, ref, more) {
 export async function playerEvent(event, context) {
   if (!["started", "paused", "ended"].includes(event?.type) || !context?.ref) return null;
   if (context.kind !== "movie" && context.kind !== "episode") return null;
-  const { ref, title, positionMs, durationMs } = context;
+  const { title, positionMs, durationMs } = context;
+  const ref = ownRef(context.ref);
+  if (!ref) return null;
   await tryKeepPlace(event.type, ref, { positionMs, durationMs, name: text(title) });
   return null;
 }
@@ -937,7 +948,7 @@ async function withHistory(p, entry) {
 async function shelfRow() {
   if (!canKeepPlace()) return [];
   try {
-    const places = (await kino.progress.list({ limit: 100 })).filter((p) => !p.done && typeof p.resume?.ref === "string").slice(0, ROW_CARDS);
+    const places = (await kino.progress.list({ limit: 100 })).filter((p) => !p.done && isPlace(p)).slice(0, ROW_CARDS);
     if (!places.length) return [];
     for (const p of places) readCard(p.resume.ref);
     const [list] = await Promise.all([kinoHistory(), lookUp(places.map((p) => p.resume.ref))]);

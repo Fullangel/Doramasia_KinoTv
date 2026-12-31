@@ -261,6 +261,22 @@ test("el idioma manda sobre la calidad, y no se anuncia la de otro idioma", asyn
   assert.deepEqual([stream.label, stream.alternatives[0].label], ["Latino · voe.sx", "Coreano · ok.ru"]);
 });
 
+test("el ref que da el reproductor del celular se guarda como el de la serie", async () => {
+  const packed = (own) => "plg1:doramasia:" + btoa(JSON.stringify(own)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const noted = chapterKino([]);
+  const { playerEvent } = await load();
+  const watch = (ref, kind) => playerEvent({ type: "paused" }, { kind, ref, title: "Uno", positionMs: 30, durationMs: 60 });
+  await watch(packed({ id: "uno", k: "episode", r: "uno-1x4", s: 1, e: 4 }), "episode");
+  await watch(packed({ id: "peli", k: "movie", r: "peliculas/peli" }), "movie");
+  await watch("uno-1x5", "episode");
+  await watch("plg1:doramasia:roto", "episode");
+  assert.deepEqual(noted.map((p) => [p.id, p.resume.ref, p.resume.episode, p.fraction]), [
+    ["uno", "uno", 4, 0.5],
+    ["peliculas~peli", "peliculas/peli", undefined, 0.5],
+    ["uno", "uno", 5, 0.5],
+  ]);
+});
+
 test("una comprobacion en segundo plano no toca Seguir viendo", async () => {
   const noted = chapterKino([["13109", "https://voe.sx/e/a"], ["13109", "https://ok.ru/videoembed/1"]], async () => { throw kinoError("not_allowed", "segundo plano"); });
   const plugin = await load();
