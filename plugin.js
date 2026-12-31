@@ -176,11 +176,13 @@ const text = (value) => (typeof value === "string" && value && !value.startsWith
 
 const SOON = "Próximamente";
 const isSoon = (item) => Boolean(item.badges?.includes(SOON));
+const ADULT = "+18";
+const isAdult = (item) => Boolean(item?.badges?.includes(ADULT));
 const LIVE_STATUS = ["EN_EMISION", "SUBIENDO"];
 
 // Estado y capitulos disponibles, como los chips del sitio.
 function badgesOf(d) {
-  const adult = (d.labels || []).some((l) => l.slug === "18") ? ["+18"] : [];
+  const adult = (d.labels || []).some((l) => l.slug === "18") ? [ADULT] : [];
   const online = d.number_of_episodes_online;
   if (d.commingSoon === true || online === 0) return [SOON, ...adult];
   const total = d.number_of_episodes;
@@ -283,7 +285,8 @@ export const search = guarded(async (query) => {
     doramas: searchFullDoramas(input: $q, page: 1, perPage: 30) { items { ${DORAMA_FIELDS} } }
     movies: searchFullMovies(input: $q, page: 1, perPage: 30) { items { ${MOVIE_FIELDS} } }
   }`, { q });
-  return [...uniqueItems(doramas.items), ...uniqueItems(movies.items)];
+  // Kino 1.3 avisa de una pelicula esperada en cuanto sale aqui: las que no se han estrenado no se listan.
+  return [...uniqueItems(doramas.items), ...uniqueItems(movies.items).filter((i) => !isSoon(i))];
 });
 
 // ---------- home ----------
@@ -309,29 +312,29 @@ function keepFront(page) {
   }
 }
 
-async function frontPage() {
+async function frontPage(siteWait = SITE_WAIT, listsWait = LISTS_WAIT) {
   const kept = readFront();
   const age = kept ? Date.now() - kept.at : -1;
   if (age >= 0 && age < PAGE_TTL) return kept.page;
-  const moviesRow = listRow("peliculas", "Últimas películas", "peliculas", LISTS_WAIT);
+  const moviesRow = listRow("peliculas", "Últimas películas", "peliculas", listsWait);
   try {
-    const [html, fresh] = await Promise.all([getHtml(BASE, SITE_WAIT), moviesRow]);
+    const [html, fresh] = await Promise.all([getHtml(BASE, siteWait), moviesRow]);
     const movies = fresh.error ? kept?.page.rows.find((row) => row.id === fresh.id) || fresh : fresh;
     const page = readSite(html, movies);
     if (movies.items.length) keepFront(page);
     return page;
   } catch (e) {
     log("portada:", e.code || "", e.message, kept ? "- se usa la guardada" : "- se arma con las listas");
-    return kept ? kept.page : listsPage(await moviesRow, e);
+    return kept ? kept.page : listsPage(await moviesRow, e, listsWait);
   }
 }
 
 // La API esta en otro servidor: sin la web y sin copia guardada, sus listas sirven de portada.
-async function listsPage(movies, cause) {
+async function listsPage(movies, cause, wait) {
   const [doramas, airing, shows] = await Promise.all([
-    listRow("doramas", "Últimos doramas", "doramas", LISTS_WAIT),
-    listRow("emision", "Doramas en emisión", "doramas", LISTS_WAIT),
-    listRow("variedades", "Últimos TV Shows", "entretenimiento", LISTS_WAIT),
+    listRow("doramas", "Últimos doramas", "doramas", wait),
+    listRow("emision", "Doramas en emisión", "doramas", wait),
+    listRow("variedades", "Últimos TV Shows", "entretenimiento", wait),
   ]);
   const rows = withItems([doramas, airing, movies, shows]);
   if (!rows.length) throw cause;
@@ -361,7 +364,7 @@ function readSite(html, movies) {
       id: slug, ref: serie?.ref || slug, title: serie?.title || title, kind: "series",
       poster: serie?.poster || image(e.still_path || e.serie_backdrop_path, "w500"),
       backdrop: image(e.serie_backdrop_path || e.still_path, "w780"),
-      badges: [`T${e.season_number} · Ep. ${e.episode_number}`],
+      badges: [`T${e.season_number} · Ep. ${e.episode_number}`, ...(isAdult(serie) ? [ADULT] : [])],
     };
   };
 
@@ -697,6 +700,46 @@ function cardRow(tab, row, tv) {
   };
 }
 
+// ---------- piezas para el Inicio y el widget del celular ----------
+// Kino corta `homeSection` a los 8 s: menos espera que en las pantallas propias.
+const PIECE_SITE_WAIT = 4500;
+const PIECE_LISTS_WAIT = 2500;
+// Cada seccion del manifiesto muestra una fila de la portada.
+const PIECES = { capitulos: "episodios", top: "tendencias", emision: "emision", peliculas: "peliculas" };
+
+export const homeSection = guarded(async ({ id, tab }) => {
+  const { rows, stars } = await frontPage(PIECE_SITE_WAIT, PIECE_LISTS_WAIT);
+  if (id === "portada") {
+    const cards = stars.filter((i) => i.backdrop).slice(0, MAX_STARS).map((item) => ({ ...starCard(item), height: 480 }));
+    return cards.length ? { root: { type: "PageView", key: "portada", autoPlayMs: 7000, children: cards } } : null;
+  }
+  const row = rows.find((r) => r.id === PIECES[id]);
+  const items = (row?.items || []).filter((i) => (i.backdrop || i.poster) && !isSoon(i)).slice(0, ROW_CARDS);
+  if (!items.length) return null;
+  // El nombre de la seccion lo escribe Kino: solo se usa la fila de tarjetas.
+  const [, root] = cardRow(tab, { ...row, items }, false).children;
+  // El texto va sobre la foto: blanco tambien cuando Kino usa un tema claro.
+  if (id !== "top") {
+    for (const card of root.children[0].children) {
+      for (const node of card.children) if (node.type === "Text") node.color = "#FFFFFF";
+    }
+  }
+  return { root };
+});
+
+// El widget de Android se ve sin abrir Kino: nada marcado como +18.
+export const widget = guarded(async () => {
+  const { rows } = await frontPage();
+  const row = rows.find((r) => r.id === "episodios") || rows[0];
+  return {
+    title: ROW_TITLES[row.id] || row.title,
+    items: row.items.filter((i) => !isAdult(i) && !isSoon(i)).slice(0, 6).map((item) => ({
+      title: item.title.slice(0, 60), subtitle: cardNote(item)?.slice(0, 60) || undefined,
+      image: item.poster, backdrop: item.backdrop, ref: item.ref, kind: item.kind,
+    })),
+  };
+});
+
 // ---------- portada de TV ----------
 // Al estilo de las apps de TV: el fondo, el titulo y el texto siguen a la tarjeta con el foco. Lo hace
 // Kino con `focusData` y `focusSlot`, sin llamar al plugin.
@@ -1016,6 +1059,7 @@ export const categories = guarded(async () => {
     ...SECTIONS.map(([id, title]) => ({ id, title, ref: id })),
     { id: "emision", title: "En emisión", ref: "emision" },
     ...GENRES.map(([slug, title]) => ({ id: "genero-" + slug, title, ref: "doramas:" + slug })),
+    ...GENRES.map(([slug, title]) => ({ id: "peliculas-" + slug, title: "Películas · " + title, ref: "peliculas:" + slug })),
   ];
 });
 
@@ -1100,7 +1144,13 @@ export const episodes = guarded(async (ref) => {
 // bysefujedu.com (captcha), do7go.com (verificacion de Cloudflare) y primeload.co, que da por WebSocket
 // un permiso para cada trozo de video: fuera de su pagina responde 403.
 const SERVERS = ["voe.sx", "callistanise.com", "uqload.vc", "ok.ru", "streamtape.com", "m1xdrop.bz", "ghbrisk.com"];
-const SPANISH = ["13109", "38"];
+// Audio de cada enlace, segun la tabla de idiomas del sitio.
+const LANGUAGES = {
+  38: "Latino", 37: "Castellano", 192: "Subtitulado", 13109: "Coreano", 13110: "Japonés", 13111: "Mandarín",
+  13112: "Tailandés", 13113: "Filipino", 13114: "Indonesio", 36: "Inglés", 343422: "Vietnamita", 1327: "Portugués",
+};
+const isSpanish = ({ lang }) => lang === "38" || lang === "37";
+const serverLabel = ({ host, lang }) => (LANGUAGES[lang] ? LANGUAGES[lang] + " · " : "") + host;
 // La extension va en la ruta: los pixeles de estadisticas llevan la URL del video en su query.
 const VIDEO_REQUEST = "^[^?#]+(\\.m3u8|\\.mpd|\\.mp4|/master\\.txt)|/get_video\\?";
 // resolve tiene 75 s en total: caben tres capturas de 18 s.
@@ -1195,8 +1245,8 @@ function addLinks(found, links) {
   for (const l of links || []) {
     try {
       const url = decodeVideoLink(l.link);
-      const spanish = SPANISH.includes(l.lang) || (found.get(url)?.spanish ?? false);
-      found.set(url, { url, host: new URL(url).host, spanish });
+      const lang = String(l.lang ?? "");
+      if (!isSpanish(found.get(url) || {})) found.set(url, { url, host: new URL(url).host, lang });
     } catch { /* enlace ilegible: se ignora */ }
   }
 }
@@ -1253,7 +1303,7 @@ export const resolve = guarded(async (ref) => {
   if (!found.size) throw failure("noEpisode", "capitulo sin enlaces: " + ref);
 
   const servers = [...found.values()].filter((s) => SERVERS.includes(s.host))
-    .sort((a, b) => b.spanish - a.spanish || serverRank(a.host) - serverRank(b.host) || SERVERS.indexOf(a.host) - SERVERS.indexOf(b.host));
+    .sort((a, b) => isSpanish(b) - isSpanish(a) || serverRank(a.host) - serverRank(b.host) || SERVERS.indexOf(a.host) - SERVERS.indexOf(b.host));
   const hosts = [...new Set([...found.values()].map((s) => s.host))].join(", ");
   if (!servers.length) throw failure(isMovie ? "rotating" : "unsupported", "sin servidor compatible: " + hosts);
   // Se leen todos a la vez para no ofrecer como copia un archivo borrado.
@@ -1261,19 +1311,22 @@ export const resolve = guarded(async (ref) => {
   const deleted = new Set();
   for (const [url, page] of pages) page.catch(() => deleted.add(url));
   let captures = 0;
+  let background = false;
   let notice = "deleted";
-  for (const [i, { url, host }] of servers.entries()) {
+  for (const [i, server] of servers.entries()) {
+    const { url, host } = server;
+    const label = serverLabel(server);
     if (captures >= MAX_CAPTURES) break;
     try {
       const stream = await resolveServer(url, pages.get(url));
       noteServer(host, true);
-      await tryKeepPlace("started", ref);
+      if (!background) await tryKeepPlace("started", ref);
       return {
         ...stream,
-        label: host,
+        label,
         alternatives: [
-          ...(stream.alternatives || []).map((copy) => ({ ...copy, label: host })),
-          ...servers.slice(i + 1).filter((s) => !deleted.has(s.url)).map((s) => ({ label: s.host, ref: `${ref}|${s.url}` })),
+          ...(stream.alternatives || []).map((copy) => ({ ...copy, label })),
+          ...servers.slice(i + 1).filter((s) => !deleted.has(s.url)).map((s) => ({ label: serverLabel(s), ref: `${ref}|${s.url}` })),
         ].slice(0, 8),
       };
     } catch (e) {
@@ -1281,6 +1334,8 @@ export const resolve = guarded(async (ref) => {
       // Si hay varios motivos se cuenta el mas util: permiso, servidor caido y, solo si fueron todos, borrado.
       if (notice !== "browser" && e.code !== "not_found") notice = videoNotice(e);
       // Sin navegador oculto (o sin su permiso) aun sirven los que traen el video en su HTML.
+      // `not_allowed` es ademas la señal de que Kino comprueba el titulo sin que nadie lo reproduzca.
+      if (e.code === "not_allowed") background = true;
       if (e.code === "browser_unavailable" || e.code === "not_allowed") continue;
       if (e.code !== "not_found") captures++;
       // Un archivo borrado o el navegador ocupado no dicen nada del servidor.
@@ -1289,6 +1344,11 @@ export const resolve = guarded(async (ref) => {
   }
   throw failure(isMovie && notice !== "browser" ? "rotating" : notice, "ningun servidor dio video: " + hosts);
 });
+
+// Kino 1.3 avisa de los capitulos nuevos de los favoritos. Antes prueba `resolve` en segundo plano, donde no
+// hay navegador oculto y casi ningun servidor responde; con `prepare` exportado se fia de `episodes`, que
+// solo lista capitulos con video.
+export async function prepare() {}
 
 // El enlace es https://embedshortener.co/e/<JWT>: su payload trae en base64 la URL real del servidor.
 function decodeVideoLink(link) {

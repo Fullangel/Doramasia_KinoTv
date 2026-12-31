@@ -38,6 +38,15 @@ const checks = {
     need(rows.length >= 5, `solo ${rows.length} filas`);
     return `${rows.length} filas`;
   },
+  async inicio() {
+    // Una tras otra: despues de la primera, la portada ya esta guardada.
+    for (const id of ["capitulos", "top", "emision", "peliculas", "portada"]) {
+      need(await plugin.homeSection({ id, tab: "doramas" }), "la seccion " + id + " esta vacia");
+    }
+    const { items } = await plugin.widget();
+    need(items.length, "el widget esta vacio");
+    return `5 secciones y ${items.length} titulos en el widget`;
+  },
   async buscador() {
     const items = await plugin.search({ q: "love" });
     need(items.length, "sin resultados para love");

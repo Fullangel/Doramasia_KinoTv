@@ -175,3 +175,74 @@ test("matchHistory empareja por nombre, tipo y año", async () => {
   assert.equal(matchHistory([last], [other]).get(last.id), other);
   assert.equal(storage.get("historial:nombre-local"), "Kino Name");
 });
+
+// ---------- 1.6.0 ----------
+const homeSite = async () => ({ body: sitePage({
+  initialDoramas: [dorama("uno"), dorama("adulta", { labels: [{ slug: "18" }] })],
+  initialEpisodes: ["uno", "adulta"].map((slug) => ({ slug: slug + "-1x4", name: slug + " 1x4", season_number: 1, episode_number: 4, serie_backdrop_path: "/b.jpg" })),
+  doramas: [dorama("uno"), dorama("dos")], list: [dorama("uno")],
+}) });
+
+test("las secciones del Inicio salen de la portada y caben en 8 s", async () => {
+  const { requests } = fakeKino({ site: homeSite, api: goodApi });
+  const plugin = await load();
+  for (const id of ["capitulos", "top", "peliculas", "portada"]) {
+    const { root } = await plugin.homeSection({ id, tab: "doramas" });
+    assert.match(JSON.stringify(root), /"go":\{"title"/, id);
+  }
+  assert.equal(await plugin.homeSection({ id: "emision", tab: "doramas" }), null);
+  const down = fakeKino().requests;
+  await assert.rejects((await load()).homeSection({ id: "top", tab: "doramas" }));
+  const waits = (site) => down.filter((r) => (r.url === "https://doramasia.com") === site).map((r) => r.timeoutMs);
+  assert.ok(Math.max(...waits(true)) + Math.max(...waits(false)) < 8000);
+  assert.ok(requests.length);
+});
+
+test("el widget muestra los capitulos nuevos sin los +18", async () => {
+  fakeKino({ site: homeSite, api: goodApi });
+  const { title, items } = await (await load()).widget();
+  assert.equal(title, "Nuevos capítulos");
+  assert.deepEqual(items.map((i) => [i.ref, i.subtitle]), [["uno", "Temporada 1 · Capítulo 4"]]);
+});
+
+test("el buscador no lista peliculas sin estrenar", async () => {
+  const api = async () => ({ body: JSON.stringify({ data: { doramas: { items: [] }, movies: { items: [movie("lista"), { ...movie("futura"), commingSoon: true }] } } }) });
+  fakeKino({ api });
+  assert.deepEqual((await (await load()).search({ q: "peli" })).map((i) => i.id), ["lista"]);
+});
+
+// Un capitulo con un servidor que necesita el navegador y otro que trae el video en su HTML.
+function chapterKino(links, capture) {
+  const noted = [];
+  const body = sitePage({ initialLinks: links.map(([lang, url]) => ({ lang, link: shortLink(url) })) });
+  const okPage = 'hlsManifestUrl":"https://cdn.example/video.m3u8"';
+  fakeKino({ other: async (url) => ({ body: url.includes("/capitulos/") ? body : url.includes("ok.ru") ? okPage : "" }) });
+  kino.browser.capture = capture || (async (url) => ({ media: [{ url: url + "/v.m3u8", headers: {} }] }));
+  kino.progress = { get: async () => null, set: async (p) => void noted.push(p) };
+  return noted;
+}
+
+test("el audio en español va primero y cada servidor dice su idioma", async () => {
+  const noted = chapterKino([["13109", "https://voe.sx/e/a"], ["38", "https://ok.ru/videoembed/1"], ["999", "https://uqload.vc/e/c"]]);
+  const stream = await (await load()).resolve("uno-1x4");
+  assert.equal(stream.label, "Latino · ok.ru");
+  assert.deepEqual(stream.alternatives.map((a) => a.label), ["Coreano · voe.sx", "uqload.vc"]);
+  assert.equal(noted.length, 1);
+});
+
+test("una comprobacion en segundo plano no toca Seguir viendo", async () => {
+  const noted = chapterKino([["13109", "https://voe.sx/e/a"], ["13109", "https://ok.ru/videoembed/1"]], async () => { throw kinoError("not_allowed", "segundo plano"); });
+  const plugin = await load();
+  assert.equal((await plugin.resolve("uno-1x4")).label, "Coreano · ok.ru");
+  assert.equal(noted.length, 0);
+  assert.equal(typeof plugin.prepare, "function");
+});
+
+test("las categorias incluyen los generos de peliculas y se pueden abrir", async () => {
+  fakeKino({ api: goodApi });
+  const plugin = await load();
+  const refs = (await plugin.categories()).map((c) => c.ref);
+  assert.equal(new Set(refs).size, refs.length);
+  assert.ok(refs.includes("peliculas:romance"));
+  assert.equal((await plugin.browse("peliculas:romance")).items[0].kind, "movie");
+});

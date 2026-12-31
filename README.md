@@ -22,10 +22,12 @@
 - **Próximos estrenos** marcados en su tarjeta, con un aviso que explica que aún no se pueden ver.
 - **En la TV**, el fondo, el título y la sinopsis cambian con la tarjeta seleccionada.
 - **Filas en el Inicio de Kino** con los últimos episodios y estrenos. Si doramasia.com no responde, se muestra la última portada guardada.
+- **Secciones para el Inicio del celular** (Kino 1.2.0 o superior): Nuevos capítulos, Top 10, En emisión, Películas y una portada de Destacados. Se agregan desde el editor del Inicio.
+- **Widget para la pantalla de Android** con los capítulos más recientes.
 - **Buscador** de series y películas.
-- **Categorías** por género y títulos en emisión.
+- **Categorías** por género, para doramas y películas, y títulos en emisión.
 - **Fichas completas:** sinopsis, géneros, temporadas y capítulos disponibles.
-- **Varios servidores de video:** si uno falla, el plugin prueba el siguiente.
+- **Varios servidores de video:** si uno falla, el plugin prueba el siguiente. El menú Servidor indica el idioma del audio de cada uno.
 
 No pide cuenta ni necesita configuración.
 
