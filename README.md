@@ -24,6 +24,8 @@
 - **Filas en el Inicio de Kino** con los últimos episodios y estrenos. Si doramasia.com no responde, se muestra la última portada guardada.
 - **Secciones para el Inicio del celular** (Kino 1.2.0 o superior): Nuevos capítulos, Top 10, En emisión, Películas y una portada de Destacados. Se agregan desde el editor del Inicio.
 - **Widget para la pantalla de Android** con los capítulos más recientes.
+- **Avisos de capítulos nuevos** en la campanita de Kino, de las series que ves o guardas en favoritos. Al tocarlos se abre Doramasia con un acceso a la serie. Se apagan en los ajustes del plugin. En los celulares con Kino 1.3.0 o superior avisa el propio Kino.
+- **Descargas** en el celular, para ver sin conexión los videos cuyo servidor lo permita.
 - **Buscador** de series y películas.
 - **Categorías** por género, para doramas y películas, y títulos en emisión.
 - **Fichas completas:** sinopsis, géneros, temporadas y capítulos disponibles.
@@ -48,11 +50,15 @@ Kino busca las versiones nuevas por su cuenta. Si una pide permisos adicionales,
 | --- | --- |
 | Abrir páginas web ocultas | Algunos servidores arman la dirección del video con sus propios scripts, y hay que abrir su página para obtenerla. |
 | Reproducir video desde cualquier servidor | Los servidores cambian con frecuencia el dominio desde el que entregan el video. |
-| Leer lo que has visto en Kino | Mostrar en **Seguir viendo** el capítulo y el avance exactos, aunque salgas sin pausar. El plugin no envía ese historial a ningún sitio. |
+| Leer lo que has visto y guardado en Kino | Mostrar en **Seguir viendo** el capítulo y el avance exactos, aunque salgas sin pausar, y saber de qué favoritos avisar. El plugin no envía tu lista a ningún sitio; para buscar capítulos nuevos solo consulta esas series en Doramasia. |
+| Descargar videos | Guardar capítulos y películas en el celular. |
+| Trabajar en segundo plano | Buscar capítulos nuevos cada seis horas; la frecuencia se puede cambiar. |
+| Mostrar avisos en la campanita | Avisar de los capítulos nuevos. |
 
 ## Problemas conocidos
 
 - Algunos títulos no tienen un servidor compatible, o su video fue borrado del servidor.
+- No todos los videos se pueden descargar: voe entrega el audio aparte y Kino no lo guarda. Si el título está en otro servidor, Kino puede usar esa copia.
 - No se admiten los servidores que piden un captcha o una verificación del navegador.
 - Un cambio en doramasia.com puede dejar de mostrar contenido hasta que se actualice el plugin.
 

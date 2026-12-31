@@ -957,6 +957,110 @@ async function shelfRow() {
   }
 }
 
+// ---------- avisos de capitulos nuevos ----------
+// Kino la ejecuta en segundo plano cada pocas horas, con 20 s y 10 peticiones de tope: aqui caben cinco.
+const NEWS_KEY = "avisos";
+const NEWS_WAIT = 3500;
+const MAX_FOLLOWED = 30;
+
+// Kino 1.3 ya avisa en el celular de lo que se ve o se guarda en favoritos; en la TV no.
+function kinoTellsNews() {
+  const [major, minor] = String(kino.appVersion).split(".").map(Number);
+  return kino.device !== "tv" && (major > 1 || (major === 1 && minor >= 3));
+}
+
+function readNews() {
+  try {
+    return JSON.parse(kino.storage.get(NEWS_KEY)) || {};
+  } catch { return {}; /* copia ilegible: se empieza a contar de nuevo */ }
+}
+
+const namesOf = (d) => [plainName(d.name_es), plainName(d.name)];
+
+// Un favorito solo trae su nombre: se busca entre las series en emision, las unicas que reciben capitulos.
+// Una que ya se seguia puede haber salido de emision justo con su ultimo capitulo: esa sale de `before`.
+async function savedSeries(before) {
+  let saved;
+  try {
+    saved = await kino.library.saved({ kind: "series", limit: 100 });
+  } catch (e) {
+    log("avisos: sin favoritos:", e.code || "", e.message);
+    return [];
+  }
+  const names = new Set(saved.map((s) => plainName(s.title)));
+  const saves = (list) => list.some((name) => name && names.has(name));
+  const refs = Object.keys(before).filter((ref) => saves(before[ref].names));
+  for (let page = 1; names.size && page <= 2; page++) {
+    const { list } = await api(`query($page: Int) { list: paginationDorama(page: $page, limit: 100, sort: _ID_DESC, filter: { emision: true, commingSoon: false }) { pageInfo { hasNextPage } items { __typename slug name name_es isTVShow } } }`, { page }, NEWS_WAIT);
+    for (const d of list.items) {
+      if (saves(namesOf(d))) refs.push(itemOf(d)?.ref);
+    }
+    if (!list.pageInfo.hasNextPage) break;
+  }
+  return refs.filter(Boolean);
+}
+
+export async function job({ id }) {
+  if (id !== "capitulos" || kinoTellsNews()) return;
+  try {
+    await lookForNews();
+  } catch (e) {
+    // Tres fallos seguidos harian que Kino pausara la tarea: con Doramasia caida se espera a la proxima vuelta.
+    log("avisos:", e.code || "", e.message);
+  }
+}
+
+async function lookForNews() {
+  const before = readNews();
+  const places = new Map((await kino.progress.list({ limit: 100 }))
+    .filter((p) => p.resume?.episode && typeof p.resume.ref === "string").map((p) => [p.resume.ref, p.resume]));
+  const refs = [...new Set([...await savedSeries(before), ...places.keys()])].slice(0, MAX_FOLLOWED);
+  const seen = {};
+  for (let i = 0; i < refs.length; i += 10) {
+    const group = refs.slice(i, i + 10);
+    const found = await api("query {" + group.map((ref, n) =>
+      ` t${n}: detailDorama(filter: { slug: ${JSON.stringify(ref.slice(ref.indexOf("/") + 1))} }) { ${DORAMA_FIELDS} }`).join("") + " }", undefined, NEWS_WAIT);
+    for (const [n, ref] of group.entries()) {
+      const serie = found["t" + n];
+      const online = serie?.number_of_episodes_online || 0;
+      const known = before[ref]?.online;
+      // El conteo baja cuando se borra un video: se guarda el mayor para no avisar dos veces del mismo capitulo.
+      seen[ref] = { online: Math.max(known ?? 0, online), names: serie ? namesOf(serie) : before[ref]?.names || [] };
+      if (known === undefined || online <= known) continue;
+      const place = places.get(ref);
+      if ((serie.seasons || []).length <= 1 && place?.episode >= online) continue;
+      const { title, id: slug } = itemOf(serie);
+      const added = online - known;
+      try {
+        await kino.notifications.post({
+          id: "cap." + slug.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 60),
+          title: title.slice(0, 80),
+          text: `${added === 1 ? "1 capítulo nuevo" : added + " capítulos nuevos"}. Ya hay ${online} para ver.`,
+          go: { screen: { args: { serie: { ref, id: slug, title: title.slice(0, 200) } } } },
+        });
+      } catch (e) {
+        // Sin avisar no se da por visto: se intenta en la proxima vuelta.
+        seen[ref].online = known;
+        log("avisos:", ref, e.code || "", e.message);
+      }
+    }
+  }
+  kino.storage.set(NEWS_KEY, JSON.stringify(seen));
+  log(`avisos: ${refs.length} series revisadas`);
+}
+
+// Kino no deja abrir una ficha desde un aviso, solo esta pantalla: aqui se ofrece ir a ella.
+function newsDialog(route) {
+  const serie = route?.args?.serie;
+  if (typeof serie?.ref !== "string" || typeof serie.title !== "string") return {};
+  return {
+    dialog: {
+      title: serie.title, body: "Hay capítulos nuevos para ver.",
+      buttons: [{ label: "Ver capítulos", variant: "primary", event: "serie", arg: JSON.stringify(serie) }, { label: "Ahora no", variant: "text" }],
+    },
+  };
+}
+
 const fullRows = async (tab) => {
   const [shelf, rows] = await Promise.all([tab === "inicio" ? shelfRow() : [], fullPage(tab)]);
   return [...shelf, ...rows];
@@ -1000,7 +1104,13 @@ export async function screen({ state, caps, device, insets }) {
   };
 }
 
-export async function screenEvent({ name, arg, value, state, device, caps }) {
+export async function screenEvent(event) {
+  if (event.name === "serie") return openTitle({ ...JSON.parse(event.arg), kind: "series" });
+  const answer = await answerEvent(event);
+  return event.name === "open" ? { ...answer, ...newsDialog(event.route) } : answer;
+}
+
+async function answerEvent({ name, arg, value, state, device, caps }) {
   if (name === "soon") {
     try {
       return await soonAnswer(tabOf(state.tab), arg);

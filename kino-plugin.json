@@ -1,7 +1,7 @@
 {
   "id": "doramasia",
   "name": "Doramasia",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "apiVersion": 37,
   "entry": "plugin.js",
   "description": "Doramas, películas y variedades de Asia, tomados de doramasia.com, con portada propia, buscador y categorías por género. No pide cuenta. Plugin no oficial.",
@@ -41,7 +41,10 @@
     "screen",
     "progress",
     "library",
-    "homeWidget"
+    "homeWidget",
+    "download",
+    "schedule",
+    "notifications"
   ],
   "section": {
     "label": "Doramasia"
@@ -59,7 +62,24 @@
     "surface": "#19191F",
     "highlight": "#EC6D0C"
   },
-  "settings": [],
+  "settings": [
+    {
+      "key": "avisos",
+      "type": "toggle",
+      "label": "Avisar de capítulos nuevos",
+      "hint": "En la campanita, de las series que ves o guardas en favoritos.",
+      "default": true
+    }
+  ],
+  "jobs": [
+    {
+      "id": "capitulos",
+      "label": { "es": "Buscar capítulos nuevos", "en": "Look for new episodes" },
+      "everyMin": 360,
+      "everyOptions": [180, 360, 720, 1440],
+      "enabledBy": "avisos"
+    }
+  ],
   "enhancements": {
     "44": {
       "capabilities": [

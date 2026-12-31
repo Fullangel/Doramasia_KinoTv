@@ -277,3 +277,113 @@ test("las categorias incluyen los generos de peliculas y se pueden abrir", async
   assert.ok(refs.includes("peliculas:romance"));
   assert.equal((await plugin.browse("peliculas:romance")).items[0].kind, "movie");
 });
+
+// Series que se siguen: `online` es cuantos capitulos con video tiene cada una en el catalogo.
+function fakeNews({ online, places = [], saved = [], storage, device = "phone", appVersion = "1.2.0", post } = {}) {
+  const posted = [];
+  const queries = [];
+  const api = async (url, { body }) => {
+    const { query } = JSON.parse(body);
+    queries.push(query);
+    const serie = (slug) => dorama(slug, { number_of_episodes_online: online[slug], seasons: [{ season_number: 1 }] });
+    if (query.includes("paginationDorama")) return { body: JSON.stringify({ data: { list: { pageInfo: { hasNextPage: false }, items: Object.keys(online).map(serie) } } }) };
+    const data = Object.fromEntries([...query.matchAll(/(t\d+): detailDorama\(filter: \{ slug: "([^"]+)"/g)].map(([, key, slug]) => [key, slug in online ? serie(slug) : null]));
+    return { body: JSON.stringify({ data }) };
+  };
+  const fake = fakeKino({ api, storage });
+  Object.assign(globalThis.kino, {
+    device, appVersion,
+    progress: { list: async () => places.map(([ref, episode]) => ({ id: ref, resume: { ref, season: 1, episode } })) },
+    library: { saved: async () => saved.map((title) => ({ title, kind: "series", ids: {} })) },
+    notifications: { post: post || (async (notice) => void posted.push(notice)) },
+  });
+  return { ...fake, posted, queries };
+}
+const runNews = async () => (await load()).job({ id: "capitulos", reason: "scheduled", lastRunMs: null, attempt: 1 });
+
+test("avisa una sola vez de los capitulos nuevos de lo que se ve o se guarda", async () => {
+  const more = { places: [["uno", 3]], saved: ["Serie dos"] };
+  const { storage, posted } = fakeNews({ online: { uno: 3, dos: 5, tres: 1 }, ...more });
+  await runNews();
+  assert.deepEqual(posted, [], "la primera vez solo cuenta");
+  const next = fakeNews({ online: { uno: 4, dos: 7, tres: 9 }, ...more, storage });
+  await runNews();
+  assert.deepEqual(next.posted.map((n) => [n.id, n.title, n.text]).sort(), [
+    ["cap.dos", "Serie dos", "2 capítulos nuevos. Ya hay 7 para ver."],
+    ["cap.uno", "Serie uno", "1 capítulo nuevo. Ya hay 4 para ver."],
+  ]);
+  // Un video borrado y repuesto no es un capitulo nuevo.
+  for (const online of [{ uno: 4, dos: 7 }, { uno: 3, dos: 7 }, { uno: 4, dos: 7 }]) {
+    const again = fakeNews({ online, ...more, storage });
+    await runNews();
+    assert.deepEqual(again.posted, []);
+  }
+});
+
+test("no avisa de un capitulo que ya se vio, y reintenta un aviso que no salio", async () => {
+  const { storage } = fakeNews({ online: { uno: 3, dos: 3 }, places: [["uno", 3], ["dos", 3]] });
+  await runNews();
+  fakeNews({ online: { uno: 4, dos: 4 }, places: [["uno", 4], ["dos", 3]], storage, post: async () => { throw kinoError("rate_limited", "muchos"); } });
+  await runNews();
+  const { posted } = fakeNews({ online: { uno: 4, dos: 4 }, places: [["uno", 4], ["dos", 3]], storage });
+  await runNews();
+  assert.deepEqual(posted.map((n) => n.id), ["cap.dos"]);
+});
+
+test("un favorito avisa aunque salga de emision, y deja de avisar al quitarlo", async () => {
+  const { storage } = fakeNews({ online: { uno: 3 }, saved: ["Serie uno"] });
+  await runNews();
+  const ended = (options) => {
+    const fake = fakeNews({ online: { uno: 4 }, storage: new Map(storage), ...options });
+    const { fetch } = globalThis.kino;
+    globalThis.kino.fetch = (url, init) => (init.body.includes("paginationDorama")
+      ? { ok: true, status: 200, text: async () => '{"data":{"list":{"pageInfo":{"hasNextPage":false},"items":[]}}}' } : fetch(url, init));
+    return fake;
+  };
+  const kept = ended({ saved: ["Serie uno"] });
+  await runNews();
+  assert.deepEqual(kept.posted.map((n) => n.id), ["cap.uno"]);
+  const removed = ended({ saved: [] });
+  await runNews();
+  assert.deepEqual(removed.posted, []);
+});
+
+test("con Doramasia caida la tarea termina sin error y no pierde la cuenta", async () => {
+  const places = [["uno", 3]];
+  const { storage } = fakeNews({ online: { uno: 3 }, places });
+  await runNews();
+  const kept = storage.get("avisos");
+  fakeNews({ online: {}, places, storage });
+  globalThis.kino.fetch = async () => { throw kinoError("network", "caido"); };
+  await runNews();
+  assert.equal(storage.get("avisos"), kept);
+});
+
+test("en el celular con Kino 1.3 calla, porque avisa Kino; en la TV sigue", async () => {
+  for (const [device, appVersion, asks] of [["phone", "1.3.0", false], ["phone", "2.0.1", false], ["tv", "1.3.0", true], ["phone", "1.2.9", true]]) {
+    const { queries } = fakeNews({ online: { uno: 3 }, places: [["uno", 3]], device, appVersion });
+    await runNews();
+    assert.equal(queries.length > 0, asks, device + " " + appVersion);
+  }
+});
+
+test("la revision de capitulos cabe en los limites de una tarea de Kino", async () => {
+  const online = Object.fromEntries(Array.from({ length: 80 }, (_, i) => ["s" + i, 2]));
+  const { requests } = fakeNews({ online, places: Object.keys(online).map((ref) => [ref, 1]), saved: ["Serie s1"] });
+  await runNews();
+  assert.ok(requests.length <= 10);
+  assert.ok(requests.reduce((sum, r) => sum + r.timeoutMs, 0) < 20000);
+});
+
+test("al tocar un aviso se ofrece abrir la serie", async () => {
+  fakeKino({ site: goodSite, api: goodApi });
+  const plugin = await load();
+  const serie = { ref: "uno", id: "uno", title: "Serie uno" };
+  const event = { state: {}, device: "phone", caps: [] };
+  const { dialog, state } = await plugin.screenEvent({ ...event, name: "open", route: { name: "main", params: {}, args: { serie } } });
+  assert.equal(state.tab, "inicio");
+  assert.equal(dialog.title, "Serie uno");
+  const [button] = dialog.buttons;
+  assert.deepEqual(await plugin.screenEvent({ ...event, name: button.event, arg: button.arg }), { go: { title: { ...serie, kind: "series" } } });
+  assert.equal((await plugin.screenEvent({ ...event, name: "open", route: { name: "main", params: {}, args: {} } })).dialog, undefined);
+});

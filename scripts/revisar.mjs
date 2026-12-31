@@ -63,6 +63,26 @@ const checks = {
     need(refs.length, "ningun dorama tiene capitulos");
     return anyResolves(refs);
   },
+  async avisos() {
+    const { items } = await plugin.browse("emision");
+    const [serie] = items;
+    const posted = [];
+    Object.assign(globalThis.kino, {
+      device: "phone", appVersion: "1.2.0",
+      progress: { list: async () => [] },
+      library: { saved: async () => [{ title: serie.title, kind: "series" }] },
+      notifications: { post: async (notice) => posted.push(notice) },
+    });
+    await plugin.job({ id: "capitulos" });
+    // Se descuenta un capitulo de lo guardado: la siguiente vuelta tiene que avisar de el.
+    const kept = JSON.parse(storage.get("avisos") || "{}");
+    need(kept[serie.ref]?.online, "no se encontro el favorito " + serie.title);
+    kept[serie.ref].online -= 1;
+    storage.set("avisos", JSON.stringify(kept));
+    await plugin.job({ id: "capitulos" });
+    need(posted.length === 1, posted.length + " avisos en vez de uno");
+    return `${posted[0].title}: ${posted[0].text}`;
+  },
   async peliculas() {
     const { items } = await plugin.browse("peliculas");
     need(items.length, "la lista de peliculas esta vacia");
