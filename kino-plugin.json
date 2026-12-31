@@ -8,6 +8,12 @@
   "author": "Fullangel",
   "homepage": "https://doramasia.com/",
   "icon": "icon.png",
+  "screenshots": [
+    "previews/1.jpg",
+    "previews/2.jpg",
+    "previews/3.jpg",
+    "previews/4.jpg"
+  ],
   "categories": [
     "series",
     "movies"
