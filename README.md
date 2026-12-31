@@ -28,7 +28,8 @@
 - **Descargas** en el celular, para ver sin conexión los videos cuyo servidor lo permita.
 - **Buscador** de series y películas.
 - **Categorías** por género, para doramas y películas, y títulos en emisión.
-- **Fichas completas:** sinopsis, géneros, temporadas y capítulos disponibles.
+- **Fichas completas:** sinopsis, géneros, temporadas y capítulos disponibles. Kino añade la nota, el reparto, la dirección y la clasificación por edad cuando TMDB las tiene.
+- **Títulos +18 ocultos** hasta que se desbloquea el código +18 de Kino (**Ajustes > Control parental**).
 - **Varios servidores de video:** si uno falla, el plugin prueba el siguiente. Entre los del mismo idioma empieza por el de mejor calidad (1080p si lo hay, luego 720p). El menú Servidor indica el idioma del audio de cada uno y, cuando se conoce, su calidad.
 
 No pide cuenta ni necesita configuración.

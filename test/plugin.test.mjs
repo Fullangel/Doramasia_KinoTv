@@ -49,8 +49,8 @@ const goodApi = async (url, { body }) => {
 
 const ids = (rows) => rows.map((row) => row.id);
 function age(storage, ms) {
-  const kept = JSON.parse(storage.get("portada"));
-  storage.set("portada", JSON.stringify({ ...kept, at: kept.at - ms }));
+  const kept = JSON.parse(storage.get("portada2"));
+  storage.set("portada2", JSON.stringify({ ...kept, at: kept.at - ms }));
 }
 
 test("la portada del sitio se guarda y se reutiliza mientras es reciente", async () => {
@@ -70,10 +70,10 @@ test("con el sitio caido se muestra la ultima portada buena", async () => {
   const rows = await (await load()).home();
   age(storage, 24 * 60 * MINUTE);
   for (const site of [undefined, brokenSite, async () => ({ body: "<h1>Mantenimiento</h1>" })]) {
-    const saved = storage.get("portada");
+    const saved = storage.get("portada2");
     fakeKino({ site, api: goodApi, storage });
     assert.equal(JSON.stringify(await (await load()).home()), JSON.stringify(rows));
-    assert.equal(storage.get("portada"), saved);
+    assert.equal(storage.get("portada2"), saved);
   }
 });
 
@@ -89,7 +89,7 @@ test("sin copia guardada la portada se arma con las listas", async () => {
   const { storage } = fakeKino({ site: brokenSite, api: goodApi });
   const plugin = await load();
   assert.deepEqual(ids(await plugin.home()), ["doramas", "emision", "peliculas", "variedades"]);
-  assert.equal(storage.has("portada"), false);
+  assert.equal(storage.has("portada2"), false);
   assert.equal((await plugin.section({ tab: "inicio" })).rows[0].id, "destacados");
 });
 
@@ -111,7 +111,7 @@ test("la pantalla de TV tambien abre con la portada guardada", async () => {
 });
 
 test("una copia ilegible o un almacen lleno no impiden la portada", async () => {
-  fakeKino({ site: goodSite, api: goodApi, storage: new Map([["portada", "{roto"]]) });
+  fakeKino({ site: goodSite, api: goodApi, storage: new Map([["portada2", "{roto"]]) });
   kino.storage.set = () => { throw kinoError("too_large", "lleno"); };
   assert.equal((await (await load()).home()).length, 2);
 });
@@ -402,4 +402,78 @@ test("al tocar un aviso se ofrece abrir la serie", async () => {
   const [button] = dialog.buttons;
   assert.deepEqual(await plugin.screenEvent({ ...event, name: button.event, arg: button.arg }), { go: { title: { ...serie, kind: "series" } } });
   assert.equal((await plugin.screenEvent({ ...event, name: "open", route: { name: "main", params: {}, args: {} } })).dialog, undefined);
+});
+
+// ---------- 1.7.2 ----------
+// Como el sitio real: la portada no dice que "adulta" es +18; solo lo dice su ficha.
+const unlabeledSite = async () => ({ body: sitePage({
+  initialDoramas: [dorama("uno"), dorama("adulta")],
+  initialEpisodes: ["uno", "adulta"].map((slug) => ({ slug: slug + "-1x4", name: slug + " 1x4", season_number: 1, episode_number: 4, serie_backdrop_path: "/b.jpg" })),
+  initialSeasons: [{ __typename: "Season", slug: "uno-2", name: "uno 2", name_es: "Serie uno 2", season_number: 2, tmdb_id: 999, poster_path: "/p.jpg" }],
+  doramas: [dorama("adulta"), dorama("uno")], list: [dorama("adulta"), dorama("uno")],
+}) });
+const cardsApi = async (url, init) => {
+  const found = [...JSON.parse(init.body).query.matchAll(/(t\d+): detail\w+\(filter: \{ slug: "([^"]+)"/g)];
+  if (!found.length) return goodApi(url, init);
+  const card = (slug) => dorama(slug, { tmdb_id: slug === "uno" ? "11" : 22, labels: slug === "adulta" ? [{ slug: "18" }] : [], genres: [{ name: "History" }] });
+  return { body: JSON.stringify({ data: Object.fromEntries(found.map(([, key, slug]) => [key, card(slug)])) }) };
+};
+
+test("la portada marca los +18 y da a Kino el id de TMDB de cada serie", async () => {
+  const { storage } = fakeKino({ site: unlabeledSite, api: cardsApi });
+  const rows = await (await load()).home();
+  const items = rows.filter((row) => row.id !== "peliculas").flatMap((row) => row.items);
+  for (const i of items) assert.deepEqual([i.ids.tmdb, i.adult], i.id === "adulta" ? [22, true] : [11, undefined], i.id);
+  assert.match(storage.get("portada2"), /"adult":true/);
+  fakeKino({ site: unlabeledSite, api: cardsApi });
+  assert.deepEqual((await (await load()).widget()).items.map((i) => i.ref), ["uno"]);
+});
+
+test("si no se pueden leer las fichas la portada sale, pero no se guarda", async () => {
+  const api = async (url, init) => { if (init.body.includes("detail")) throw kinoError("network", "caido"); return goodApi(url, init); };
+  const { storage } = fakeKino({ site: unlabeledSite, api });
+  assert.ok((await (await load()).home()).length);
+  assert.equal(storage.has("portada2"), false);
+});
+
+test("las pantallas propias solo muestran los +18 con el codigo desbloqueado", async () => {
+  for (const device of [{ device: "tv", caps: ["immersive", "focusDetails"] }, { device: "phone", caps: ["immersive"] }, { device: "phone", caps: [] }]) {
+    fakeKino({ site: unlabeledSite, api: cardsApi });
+    const plugin = await load();
+    const opened = await plugin.screenEvent({ name: "open", state: {}, ...device });
+    assert.doesNotMatch(JSON.stringify(opened), /adulta/);
+    const draw = async (adultsUnlocked) => JSON.stringify(await plugin.screen({ state: opened.state, ...device, adultsUnlocked }));
+    for (const locked of [undefined, false]) assert.doesNotMatch(await draw(locked), /adulta/);
+    const open = await draw(true);
+    assert.match(open, /adulta/);
+    assert.match(open, /"adult":true/);
+  }
+  const plugin = await load();
+  for (const id of ["capitulos", "top", "portada"]) assert.doesNotMatch(JSON.stringify(await plugin.homeSection({ id, tab: "doramas" })), /adulta/);
+  assert.equal((await plugin.section({ tab: "inicio" })).hero.title, "Serie uno");
+});
+
+test("la portada, sus peliculas y sus fichas caben en los limites de Kino", async () => {
+  for (const [call, limit] of [[(p) => p.home(), 20000], [(p) => p.homeSection({ id: "top", tab: "doramas" }), 8000]]) {
+    const { requests } = fakeKino({ site: unlabeledSite, api: cardsApi });
+    await call(await load());
+    const longest = (list) => Math.max(...list.map((r) => r.timeoutMs));
+    // La primera consulta a la API va a la vez que la portada; las fichas, despues.
+    assert.ok(longest(requests.slice(0, 2)) + longest(requests.slice(2)) < limit);
+  }
+});
+
+test("no avisa en la campanita de una serie +18", async () => {
+  const more = { places: [["uno", 1]] };
+  const { storage } = fakeNews({ online: { uno: 3 }, ...more });
+  await runNews();
+  const { posted } = fakeNews({ online: { uno: 5 }, ...more, storage });
+  const plain = kino.fetch;
+  kino.fetch = async (...args) => {
+    const r = await plain(...args);
+    const body = (await r.text()).replaceAll('"number_of_episodes_online"', '"labels":[{"slug":"18"}],"number_of_episodes_online"');
+    return { ...r, text: async () => body };
+  };
+  await runNews();
+  assert.deepEqual(posted, []);
 });

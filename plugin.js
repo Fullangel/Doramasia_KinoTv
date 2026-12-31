@@ -105,7 +105,7 @@ function arraysOf(flight, key) {
 // ---------- catalogo ----------
 // La API GraphQL que usa la propia web para paginar, buscar y listar capitulos.
 const API = "https://user-api.seriesapi.co/graphql";
-const TITLE_FIELDS = "__typename _id slug name name_es poster_path backdrop_path overview genres { name } labels { slug }";
+const TITLE_FIELDS = "__typename _id tmdb_id slug name name_es poster_path backdrop_path overview genres { name } labels { slug }";
 const DORAMA_FIELDS = TITLE_FIELDS + " isTVShow first_air_date number_of_episodes number_of_episodes_online seasons { season_number status emision }";
 const MOVIE_FIELDS = TITLE_FIELDS + " release_date commingSoon runtime";
 
@@ -178,6 +178,8 @@ const SOON = "Próximamente";
 const isSoon = (item) => Boolean(item.badges?.includes(SOON));
 const ADULT = "+18";
 const isAdult = (item) => Boolean(item?.badges?.includes(ADULT));
+// El sitio deja estos generos en ingles.
+const GENRE_NAMES = { History: "Historia", War: "Bélica", Music: "Música", Talk: "Entrevistas", "TV Movie": "Película de TV" };
 const LIVE_STATUS = ["EN_EMISION", "SUBIENDO"];
 
 // Estado y capitulos disponibles, como los chips del sitio.
@@ -200,6 +202,8 @@ function itemOf(d) {
   if (!slug || !title) return null;
   const movie = /^Movie/.test(d.__typename || "") || d.type === "movie";
   const date = text(d.first_air_date) || text(d.release_date) || "";
+  const badges = badgesOf(d);
+  const tmdb = Number(d.tmdb_id);
   return {
     id: slug,
     ref: movie ? "peliculas/" + slug : d.isTVShow === true ? "variedades/" + slug : slug,
@@ -210,17 +214,21 @@ function itemOf(d) {
     backdrop: image(d.backdrop_path || d.serie_backdrop_path, "w780"),
     overview: text(d.overview),
     year: /^\d{4}/.test(date) ? date.slice(0, 4) : undefined,
-    genres: (d.genres || []).map((g) => text(g.name)).filter(Boolean).slice(0, 5),
-    badges: badgesOf(d),
+    genres: (d.genres || []).map((g) => GENRE_NAMES[g.name] || text(g.name)).filter(Boolean).slice(0, 5),
+    badges,
+    // Kino completa la ficha con TMDB: nota, reparto, direccion y clasificacion por edad.
+    ids: tmdb > 0 ? { tmdb } : undefined,
+    // Kino solo lo muestra con su codigo +18 desbloqueado.
+    adult: badges.includes(ADULT) || undefined,
     runtimeMinutes: movie && d.runtime > 0 ? d.runtime : undefined,
   };
 }
 
-// Una temporada abre su dorama: su slug es el del dorama mas "-<numero>".
+// Una temporada abre su dorama: su slug es el del dorama mas "-<numero>". Su id de TMDB no es el de la serie.
 function seasonItem(s) {
   // La primera temporada no necesita el "1" que le pone el sitio.
   const title = s.season_number > 1 ? s.name_es : s.serie_name_es;
-  return itemOf({ ...s, name: s.serie_name || s.name, name_es: title, slug: String(s.slug || "").replace(/-\d+$/, "") });
+  return itemOf({ ...s, name: s.serie_name || s.name, name_es: title, slug: String(s.slug || "").replace(/-\d+$/, ""), tmdb_id: undefined });
 }
 
 function uniqueItems(list, toItem = itemOf) {
@@ -297,7 +305,8 @@ const CARDS_WAIT = 5000;
 const PAGE_TTL = 10 * 60 * 1000;
 
 // La ultima portada buena queda guardada: se usa si es reciente o si el sitio no responde.
-const FRONT_KEY = "portada";
+// La clave cambio en la 1.7.2: las copias anteriores no dicen que titulos son +18.
+const FRONT_KEY = "portada2";
 const FRONT_TTL = 7 * 24 * 60 * 60 * 1000;
 function readFront() {
   try {
@@ -312,7 +321,26 @@ function keepFront(page) {
   }
 }
 
-async function frontPage(siteWait = SITE_WAIT, listsWait = LISTS_WAIT) {
+// La portada del sitio casi nunca dice que titulos son +18 ni su id de TMDB: salen de sus fichas.
+// Devuelve si se pudieron leer todas; si no, la portada no se guarda y se intenta la proxima vez.
+async function completeFront(page, wait) {
+  const lists = [page.stars, page.soon, ...page.rows.map((row) => row.items)];
+  // Las peliculas recientes ya llegan completas de la API.
+  const refs = lists.flat().filter((i) => !i.ids).map((i) => i.ref);
+  await lookUp(refs, wait);
+  for (const list of lists) {
+    for (const item of list) {
+      const more = looked.get(item.ref);
+      if (!more) continue;
+      item.ids = more.ids || item.ids;
+      if (isAdult(more) && !isAdult(item)) item.badges = [...(item.badges || []).slice(0, 2), ADULT];
+      item.adult = isAdult(item) || undefined;
+    }
+  }
+  return refs.every((ref) => looked.has(ref));
+}
+
+async function frontPage(siteWait = SITE_WAIT, listsWait = LISTS_WAIT, cardsWait = CARDS_WAIT) {
   const kept = readFront();
   const age = kept ? Date.now() - kept.at : -1;
   if (age >= 0 && age < PAGE_TTL) return kept.page;
@@ -321,7 +349,8 @@ async function frontPage(siteWait = SITE_WAIT, listsWait = LISTS_WAIT) {
     const [html, fresh] = await Promise.all([getHtml(BASE, siteWait), moviesRow]);
     const movies = fresh.error ? kept?.page.rows.find((row) => row.id === fresh.id) || fresh : fresh;
     const page = readSite(html, movies);
-    if (movies.items.length) keepFront(page);
+    const complete = await completeFront(page, cardsWait);
+    if (movies.items.length && complete) keepFront(page);
     return page;
   } catch (e) {
     log("portada:", e.code || "", e.message, kept ? "- se usa la guardada" : "- se arma con las listas");
@@ -423,7 +452,7 @@ export const section = guarded(async ({ tab }) => {
   const chosen = tabOf(tab);
   const { stars, rows } = await tabPage(chosen);
   const featured = chosen === "inicio" ? withItems([{ id: "destacados", title: "Destacados", items: stars }]) : [];
-  return { tabs: TABS, tab: chosen, hero: heroOf(stars[0]), rows: [...featured, ...rows] };
+  return { tabs: TABS, tab: chosen, hero: heroOf(stars.find((i) => !isAdult(i))), rows: [...featured, ...rows] };
 });
 
 // ---------- pantalla propia ----------
@@ -450,11 +479,10 @@ function shorten(value, max) {
 }
 
 function starCard(item) {
-  const { ref, kind, id, title } = item;
   return {
-    type: "heroCard", title, text: item.overview && shorten(item.overview, 160),
+    type: "heroCard", title: item.title, text: item.overview && shorten(item.overview, 160),
     image: item.backdrop?.replace("/w780/", "/w1280/") || item.poster,
-    buttons: [{ type: "ElevatedButton", icon: "play", labelText: "Ver ahora", onPressed: { go: { title: { ref, kind, id, title } } } }],
+    buttons: [{ type: "ElevatedButton", icon: "play", labelText: "Ver ahora", onPressed: openTitle(item) }],
   };
 }
 
@@ -484,7 +512,7 @@ function pageNodes(tab, { stars, rows }) {
 const STAGE_HEIGHT = { compact: 480, expanded: 400 };
 
 function coverPage(item) {
-  const { ref, kind, id, title } = item;
+  const { id, title } = item;
   const facts = [...(item.badges || []), ...(item.genres || [])].slice(0, 4).join("  ·  ");
   return {
     type: "Stack", key: "portada-" + id, fill: true, height: STAGE_HEIGHT,
@@ -498,7 +526,7 @@ function coverPage(item) {
           { type: "Text", text: title, style: "h2", maxLines: 2 },
           ...(facts ? [{ type: "Text", text: facts, style: "label", maxLines: 1 }] : []),
           ...(item.overview ? [{ type: "Text", text: shorten(item.overview, 160), style: "p", maxLines: 3, maxWidth: 560 }] : []),
-          { type: "ElevatedButton", icon: "play", labelText: "Ver ahora", onPressed: { go: { title: { ref, kind, id, title } } } },
+          { type: "ElevatedButton", icon: "play", labelText: "Ver ahora", onPressed: openTitle(item) },
         ],
       },
     ],
@@ -558,7 +586,7 @@ const ROW_CARDS = 10;
 
 // Fichas pedidas aparte, por ref. El servidor rechaza una consulta con 30 titulos; con 10 responde.
 const looked = new Map();
-async function lookUp(refs) {
+async function lookUp(refs, wait = CARDS_WAIT) {
   const missing = [...new Set(refs)].filter((ref) => !looked.has(ref));
   const groups = [];
   for (let i = 0; i < missing.length; i += 10) groups.push(missing.slice(i, i + 10));
@@ -567,7 +595,7 @@ async function lookUp(refs) {
       const found = await api("query {" + group.map((ref, i) => {
         const [query, fields] = ref.startsWith("peliculas/") ? ["detailMovie", MOVIE_FIELDS] : ["detailDorama", DORAMA_FIELDS];
         return ` t${i}: ${query}(filter: { slug: ${JSON.stringify(ref.slice(ref.indexOf("/") + 1))} }) { ${fields} }`;
-      }).join("") + " }", undefined, CARDS_WAIT);
+      }).join("") + " }", undefined, wait);
       group.forEach((ref, i) => looked.set(ref, found["t" + i] ? itemOf(found["t" + i]) : null));
     } catch (e) {
       log("fichas:", e.code || "", e.message);
@@ -601,7 +629,7 @@ async function fullPage(tab) {
 
 const isCount = (badge) => / ep\.$/.test(badge);
 const isChapter = (badge) => /^T\d+ · Ep\. /.test(badge);
-const genresOf = (item) => (item.genres || []).slice(0, 2).map((g) => (g === "History" ? "Historia" : g));
+const genresOf = (item) => (item.genres || []).slice(0, 2);
 
 // La linea bajo el nombre: un solo dato util, segun la fila.
 function cardNote(item) {
@@ -615,16 +643,16 @@ function cardNote(item) {
 }
 
 // Lo que se ve arriba mientras la tarjeta tiene el foco. El texto va siempre: si falta, Kino deja el anterior.
-function focusOf({ ref, kind, id, title, ...item }) {
+function focusOf({ ref, kind, id, title, adult, ...item }) {
   const facts = [item.year, ...genresOf(item), item.runtimeMinutes && item.runtimeMinutes + " min", ...(item.badges || []).filter((b) => !isChapter(b))];
   const lines = [facts.filter(Boolean).join(" · "), item.overview && shorten(item.overview, 160)].filter(Boolean);
   return {
     backdrop: item.backdrop?.replace("/w780/", "/w1280/") || item.poster,
-    title: title.slice(0, 200), subtitle: lines.join("\n").slice(0, 300) || "Doramasia", ref, kind, id,
+    title: title.slice(0, 200), subtitle: lines.join("\n").slice(0, 300) || "Doramasia", ref, kind, id, adult,
   };
 }
 
-const openTitle = ({ ref, kind, id, title }) => ({ go: { title: { ref, kind, id, title } } });
+const openTitle = ({ ref, kind, id, title, adult }) => ({ go: { title: { ref, kind, id, title, ...(adult ? { adult } : {}) } } });
 // La ficha de Kino presenta un titulo sin estrenar como un error: se explica antes de abrirla.
 const pressCard = (item) => (isSoon(item) ? { event: "soon", arg: item.ref } : openTitle(item));
 
@@ -708,13 +736,13 @@ const PIECE_LISTS_WAIT = 2500;
 const PIECES = { capitulos: "episodios", top: "tendencias", emision: "emision", peliculas: "peliculas" };
 
 export const homeSection = guarded(async ({ id, tab }) => {
-  const { rows, stars } = await frontPage(PIECE_SITE_WAIT, PIECE_LISTS_WAIT);
+  const { rows, stars } = await frontPage(PIECE_SITE_WAIT, PIECE_LISTS_WAIT, PIECE_LISTS_WAIT);
   if (id === "portada") {
-    const cards = stars.filter((i) => i.backdrop).slice(0, MAX_STARS).map((item) => ({ ...starCard(item), height: 480 }));
+    const cards = stars.filter((i) => i.backdrop && !isAdult(i)).slice(0, MAX_STARS).map((item) => ({ ...starCard(item), height: 480 }));
     return cards.length ? { root: { type: "PageView", key: "portada", autoPlayMs: 7000, children: cards } } : null;
   }
   const row = rows.find((r) => r.id === PIECES[id]);
-  const items = (row?.items || []).filter((i) => (i.backdrop || i.poster) && !isSoon(i)).slice(0, ROW_CARDS);
+  const items = (row?.items || []).filter((i) => (i.backdrop || i.poster) && !isSoon(i) && !isAdult(i)).slice(0, ROW_CARDS);
   if (!items.length) return null;
   // El nombre de la seccion lo escribe Kino: solo se usa la fila de tarjetas.
   const [, root] = cardRow(tab, { ...row, items }, false).children;
@@ -1037,7 +1065,8 @@ async function lookForNews() {
       const known = before[ref]?.online;
       // El conteo baja cuando se borra un video: se guarda el mayor para no avisar dos veces del mismo capitulo.
       seen[ref] = { online: Math.max(known ?? 0, online), names: serie ? namesOf(serie) : before[ref]?.names || [] };
-      if (known === undefined || online <= known) continue;
+      // La campanita se ve sin el codigo +18.
+      if (known === undefined || online <= known || isAdult(itemOf(serie))) continue;
       const place = places.get(ref);
       if ((serie.seasons || []).length <= 1 && place?.episode >= online) continue;
       const { title, id: slug } = itemOf(serie);
@@ -1072,9 +1101,13 @@ function newsDialog(route) {
   };
 }
 
-const fullRows = async (tab) => {
+// Kino no esconde los +18 en una pantalla propia: se quitan aqui mientras su codigo este bloqueado.
+const allowed = (items, unlocked) => (unlocked === true ? items : items.filter((i) => !isAdult(i)));
+const allowedRows = (rows, unlocked) => withItems(rows.map((row) => ({ ...row, items: allowed(row.items, unlocked) })));
+
+const fullRows = async (tab, unlocked) => {
   const [shelf, rows] = await Promise.all([tab === "inicio" ? shelfRow() : [], fullPage(tab)]);
-  return [...shelf, ...rows];
+  return allowedRows([...shelf, ...rows], unlocked);
 };
 const followsFocus = (device, caps) => device === "tv" && Boolean(caps?.includes("immersive") && caps.includes("focusDetails"));
 // Una TV sin detalle de foco conserva las filas de Kino.
@@ -1086,7 +1119,7 @@ function noticeText(e) {
   return notice.userMessage || NOTICES.rejected[1];
 }
 
-export async function screen({ state, caps, device, insets }) {
+export async function screen({ state, caps, device, insets, adultsUnlocked }) {
   const tab = tabOf(state.tab);
   // Kino pudo cerrar el motor con la pantalla abierta: entonces se carga otra vez.
   let { failed } = state;
@@ -1095,7 +1128,10 @@ export async function screen({ state, caps, device, insets }) {
   if (state.tab && !failed) {
     try {
       page = pages.get(tab)?.page || await loadPage(tab);
-      if (hasCards(device, caps)) page = { stars: page.stars, rows: await fullRows(tab) };
+      page = {
+        stars: allowed(page.stars, adultsUnlocked),
+        rows: hasCards(device, caps) ? await fullRows(tab, adultsUnlocked) : allowedRows(page.rows, adultsUnlocked),
+      };
     } catch (e) {
       failed = noticeText(e);
     }
@@ -1121,7 +1157,7 @@ export async function screenEvent(event) {
   return event.name === "open" ? { ...answer, ...newsDialog(event.route) } : answer;
 }
 
-async function answerEvent({ name, arg, value, state, device, caps }) {
+async function answerEvent({ name, arg, value, state, device, caps, adultsUnlocked }) {
   if (name === "soon") {
     try {
       return await soonAnswer(tabOf(state.tab), arg);
@@ -1140,7 +1176,7 @@ async function answerEvent({ name, arg, value, state, device, caps }) {
     await loadPage(tab);
     const answer = { state: { tab, failed: null } };
     if (!hasCards(device, caps)) return answer;
-    const [row] = await fullRows(tab);
+    const [row] = await fullRows(tab, adultsUnlocked);
     if (device !== "tv") return answer;
     // Al cambiar de pestaña el foco se queda en ella; al abrir va a la primera tarjeta.
     return name === "tab" || !row ? answer : { ...answer, focus: cardKey(tab, row, row.items[0]) };
@@ -1198,8 +1234,8 @@ export const browse = guarded(async (ref, cursor) => {
 // ---------- fichas ----------
 // Ficha de un titulo a partir de su item, con las imagenes mas grandes.
 function infoOf(d) {
-  const { title, overview, genres, year, runtimeMinutes } = itemOf(d);
-  return { title, overview, genres, year, runtimeMinutes, poster: image(d.poster_path, "w500"), backdrop: image(d.backdrop_path, "w1280") };
+  const { title, overview, genres, year, runtimeMinutes, ids } = itemOf(d);
+  return { ids, title, overview, genres, year, runtimeMinutes, poster: image(d.poster_path, "w500"), backdrop: image(d.backdrop_path, "w1280") };
 }
 
 async function movieDetail(ref) {
