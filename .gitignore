@@ -3,3 +3,6 @@
 .kino-storage.json
 .kino-secrets.json
 .kino-shared.json
+
+# Clave de firma del autor: nunca en el repositorio.
+*.pem

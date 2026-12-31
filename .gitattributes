@@ -1,0 +1,2 @@
+# La firma cubre los bytes exactos de plugin.js: siempre con finales LF.
+plugin.js text eol=lf
