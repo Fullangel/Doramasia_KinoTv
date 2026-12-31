@@ -477,3 +477,47 @@ test("no avisa en la campanita de una serie +18", async () => {
   await runNews();
   assert.deepEqual(posted, []);
 });
+
+// La API cuenta cada titulo de una consulta, no cada peticion, y rechaza a partir de 150 por minuto.
+const meteredApi = (limit) => {
+  const meter = { used: 0 };
+  meter.api = async (url, init) => {
+    meter.used += JSON.parse(init.body).query.match(/ t\d+: /g)?.length || 1;
+    if (meter.used > limit) return { body: JSON.stringify({ errors: [{ message: "ThrottlerException: Too Many Requests" }], data: null }) };
+    return cardsApi(url, init);
+  };
+  return meter;
+};
+const bigSite = async () => ({ body: sitePage({ initialDoramas: Array.from({ length: 60 }, (_, i) => dorama("serie-" + i)) }) });
+
+test("la portada guardada ahorra las fichas ya leidas, tambien en un motor nuevo", async () => {
+  const withText = (meter) => async (url, init) => {
+    const { body } = await meter.api(url, init);
+    return { body: body.replaceAll('"__typename":"Dorama"', '"__typename":"Dorama","overview":"Sinopsis"') };
+  };
+  const first = meteredApi(150);
+  const { storage } = fakeKino({ site: bigSite, api: withText(first) });
+  const plugin = await load();
+  await plugin.home();
+  assert.ok(first.used <= 62, "gasto " + first.used);
+  age(storage, 11 * MINUTE);
+  const later = meteredApi(150);
+  fakeKino({ site: bigSite, api: withText(later), storage });
+  const fresh = await load();
+  const device = { device: "phone", caps: ["immersive"] };
+  const { state } = await fresh.screenEvent({ name: "open", state: {}, ...device });
+  await fresh.screen({ state, ...device });
+  assert.ok(later.used <= 2, "gasto " + later.used);
+});
+
+test("tras un rechazo por exceso de consultas la portada no insiste durante un minuto", async () => {
+  const meter = meteredApi(20);
+  const { requests } = fakeKino({ site: bigSite, api: meter.api });
+  const plugin = await load();
+  assert.ok((await plugin.home()).length);
+  const before = [requests.length, meter.used];
+  await plugin.home();
+  await plugin.homeSection({ id: "emision", tab: "inicio" });
+  await plugin.widget();
+  assert.deepEqual([requests.length, meter.used], before);
+});

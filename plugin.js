@@ -251,7 +251,7 @@ const GENRES = [
 const PAGE_SIZE = 30;
 
 // Refs de lista: "doramas", "peliculas", "variedades", "emision", o con genero: "doramas:romance".
-async function listPage(ref, page = 1, timeoutMs) {
+async function listPage(ref, page = 1, timeoutMs, limit = PAGE_SIZE) {
   const [section, genre] = ref.split(":");
   const movies = section === "peliculas";
   const filter = { commingSoon: false, ...(genre ? { genreSlugs: [genre] } : {}) };
@@ -260,16 +260,17 @@ async function listPage(ref, page = 1, timeoutMs) {
   const { list } = await api(movies
     ? `query($page: Int, $limit: Int, $filter: FilterMoviesInput) { list: paginationMovie(page: $page, limit: $limit, sort: _ID_DESC, filter: $filter) { pageInfo { hasNextPage } items { ${MOVIE_FIELDS} } } }`
     : `query($page: Int, $limit: Int, $filter: FilterDoramasInput) { list: paginationDorama(page: $page, limit: $limit, sort: _ID_DESC, filter: $filter) { pageInfo { hasNextPage } items { ${DORAMA_FIELDS} } } }`,
-  { page, limit: PAGE_SIZE, filter }, timeoutMs);
+  { page, limit, filter }, timeoutMs);
+  uniqueItems(list.items).forEach(rememberCard);
   // Una serie anunciada pero sin capitulos no se puede ver todavia.
   const items = uniqueItems(list.items.filter((d) => d.number_of_episodes_online !== 0));
   return { items, more: list.pageInfo.hasNextPage };
 }
 
 // Fila de una lista; una que falla queda vacia y no tumba a las demas.
-async function listRow(ref, title, genre, timeoutMs) {
+async function listRow(ref, title, genre, timeoutMs, limit) {
   try {
-    return { id: ref.replace(":", "-"), title, ref, genre, items: (await listPage(ref, 1, timeoutMs)).items };
+    return { id: ref.replace(":", "-"), title, ref, genre, items: (await listPage(ref, 1, timeoutMs, limit)).items.slice(0, PAGE_SIZE) };
   } catch (e) {
     log("fila", ref, "fallo:", e.code || "", e.message);
     return { id: ref.replace(":", "-"), title, items: [], error: e };
@@ -321,48 +322,62 @@ function keepFront(page) {
   }
 }
 
-// La portada del sitio casi nunca dice que titulos son +18 ni su id de TMDB: salen de sus fichas.
-// Devuelve si se pudieron leer todas; si no, la portada no se guarda y se intenta la proxima vez.
-async function completeFront(page, wait) {
-  const lists = [page.stars, page.soon, ...page.rows.map((row) => row.items)];
-  // Las peliculas recientes ya llegan completas de la API.
-  const refs = lists.flat().filter((i) => !i.ids).map((i) => i.ref);
-  await lookUp(refs, wait);
-  for (const list of lists) {
-    for (const item of list) {
-      const more = looked.get(item.ref);
-      if (!more) continue;
-      item.ids = more.ids || item.ids;
-      if (isAdult(more) && !isAdult(item)) item.badges = [...(item.badges || []).slice(0, 2), ADULT];
-      item.adult = isAdult(item) || undefined;
-    }
-  }
-  return refs.every((ref) => looked.has(ref));
+// Lo que la portada del sitio no trae de un titulo: sale de su ficha.
+function fillItem(item, more) {
+  if (!more) return item;
+  // El año de la ficha es el del estreno de la serie: en una segunda temporada confunde.
+  const year = item.year || (/ \d+$/.test(item.title) ? undefined : more.year);
+  const badges = isAdult(more) && !isAdult(item) ? [...(item.badges || []).slice(0, 2), ADULT] : item.badges;
+  return {
+    ...item, year, badges, ids: item.ids || more.ids, adult: isAdult({ badges }) || undefined,
+    overview: item.overview || more.overview, genres: item.genres?.length ? item.genres : more.genres,
+  };
 }
+
+// La portada del sitio casi nunca dice que titulos son +18 ni su id de TMDB. Cada ficha gasta una de las
+// 150 consultas por minuto de la API: primero se usa la copia guardada y despues se piden las que falten.
+// Devuelve la portada y si se pudieron leer todas.
+async function completeFront(page, kept, wait) {
+  const listsOf = ({ stars, soon, rows }) => [...stars, ...soon, ...rows.flatMap((row) => row.items)];
+  for (const item of kept ? listsOf(kept) : []) if (item.overview && !looked.has(item.ref)) looked.set(item.ref, item);
+  const refs = listsOf(page).filter((i) => !i.ids).map((i) => i.ref);
+  await lookUp(refs, wait);
+  const fill = (items) => items.map((item) => fillItem(item, looked.get(item.ref)));
+  return {
+    page: { stars: fill(page.stars), soon: fill(page.soon), rows: page.rows.map((row) => ({ ...row, items: fill(row.items) })) },
+    complete: refs.every((ref) => looked.has(ref)),
+  };
+}
+
+// Una portada incompleta no se guarda, pero sirve un minuto: pedirla en cada llamada agotaria la API.
+const RETRY_AFTER = 60 * 1000;
+let partial = null;
 
 async function frontPage(siteWait = SITE_WAIT, listsWait = LISTS_WAIT, cardsWait = CARDS_WAIT) {
   const kept = readFront();
   const age = kept ? Date.now() - kept.at : -1;
   if (age >= 0 && age < PAGE_TTL) return kept.page;
-  const moviesRow = listRow("peliculas", "Últimas películas", "peliculas", listsWait);
+  if (partial && Date.now() - partial.at < RETRY_AFTER) return partial.page;
+  // Una lista de 100 cuenta como una sola consulta y ahorra la mitad de las fichas.
+  const moviesRow = listRow("peliculas", "Últimas películas", "peliculas", listsWait, 100);
+  const airing = listRow("emision", "Doramas en emisión", "doramas", listsWait, 100);
   try {
-    const [html, fresh] = await Promise.all([getHtml(BASE, siteWait), moviesRow]);
+    const [html, fresh] = await Promise.all([getHtml(BASE, siteWait), moviesRow, airing]);
     const movies = fresh.error ? kept?.page.rows.find((row) => row.id === fresh.id) || fresh : fresh;
-    const page = readSite(html, movies);
-    const complete = await completeFront(page, cardsWait);
+    const { page, complete } = await completeFront(readSite(html, movies), kept?.page, cardsWait);
     if (movies.items.length && complete) keepFront(page);
+    partial = complete ? null : { at: Date.now(), page };
     return page;
   } catch (e) {
     log("portada:", e.code || "", e.message, kept ? "- se usa la guardada" : "- se arma con las listas");
-    return kept ? kept.page : listsPage(await moviesRow, e, listsWait);
+    return kept ? kept.page : listsPage(await moviesRow, await airing, e, listsWait);
   }
 }
 
 // La API esta en otro servidor: sin la web y sin copia guardada, sus listas sirven de portada.
-async function listsPage(movies, cause, wait) {
-  const [doramas, airing, shows] = await Promise.all([
+async function listsPage(movies, airing, cause, wait) {
+  const [doramas, shows] = await Promise.all([
     listRow("doramas", "Últimos doramas", "doramas", wait),
-    listRow("emision", "Doramas en emisión", "doramas", wait),
     listRow("variedades", "Últimos TV Shows", "entretenimiento", wait),
   ]);
   const rows = withItems([doramas, airing, movies, shows]);
@@ -586,7 +601,14 @@ const ROW_CARDS = 10;
 
 // Fichas pedidas aparte, por ref. El servidor rechaza una consulta con 30 titulos; con 10 responde.
 const looked = new Map();
+function rememberCard(item) {
+  // La portada no dice que serie es una variedad: tambien se guarda por su slug.
+  for (const ref of item.kind === "movie" ? [item.ref] : [item.ref, item.id]) looked.set(ref, item);
+}
+let crowdedAt = 0;
 async function lookUp(refs, wait = CARDS_WAIT) {
+  // Tras un rechazo por exceso de consultas se deja libre la API para lo que abra la persona.
+  if (Date.now() - crowdedAt < RETRY_AFTER) return;
   const missing = [...new Set(refs)].filter((ref) => !looked.has(ref));
   const groups = [];
   for (let i = 0; i < missing.length; i += 10) groups.push(missing.slice(i, i + 10));
@@ -598,6 +620,7 @@ async function lookUp(refs, wait = CARDS_WAIT) {
       }).join("") + " }", undefined, wait);
       group.forEach((ref, i) => looked.set(ref, found["t" + i] ? itemOf(found["t" + i]) : null));
     } catch (e) {
+      if (e.code === "rate_limited") crowdedAt = Date.now();
       log("fichas:", e.code || "", e.message);
     }
   }));
@@ -615,15 +638,7 @@ async function fullPage(tab) {
   }
   rows = withItems(rows.map((row) => ({ ...row, items: row.items.filter((i) => i.backdrop || i.poster).slice(0, ROW_CARDS) })));
   await lookUp(rows.flatMap((row) => row.items).filter((i) => !i.overview).map((i) => i.ref));
-  page.full = rows.map((row) => ({
-    ...row,
-    items: row.items.map((item) => {
-      const more = looked.get(item.ref);
-      // El año de la ficha es el del estreno de la serie: en una segunda temporada confunde.
-      const year = item.year || (/ \d+$/.test(item.title) ? undefined : more?.year);
-      return more ? { ...item, year, overview: item.overview || more.overview, genres: item.genres?.length ? item.genres : more.genres } : item;
-    }),
-  }));
+  page.full = rows.map((row) => ({ ...row, items: row.items.map((item) => fillItem(item, looked.get(item.ref))) }));
   return page.full;
 }
 
