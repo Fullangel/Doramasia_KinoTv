@@ -1150,7 +1150,7 @@ const LANGUAGES = {
   13112: "Tailandés", 13113: "Filipino", 13114: "Indonesio", 36: "Inglés", 343422: "Vietnamita", 1327: "Portugués",
 };
 const isSpanish = ({ lang }) => lang === "38" || lang === "37";
-const serverLabel = ({ host, lang }) => (LANGUAGES[lang] ? LANGUAGES[lang] + " · " : "") + host;
+const serverLabel = ({ host, lang, height }) => (LANGUAGES[lang] ? LANGUAGES[lang] + " · " : "") + host + (height ? ` · ${height}p` : "");
 // La extension va en la ruta: los pixeles de estadisticas llevan la URL del video en su query.
 const VIDEO_REQUEST = "^[^?#]+(\\.m3u8|\\.mpd|\\.mp4|/master\\.txt)|/get_video\\?";
 // resolve tiene 75 s en total: caben tres capturas de 18 s.
@@ -1168,6 +1168,15 @@ function mimeOf(url) {
   if (/\.mpd$/i.test(path)) return "application/dash+xml";
   return /\.webm$/i.test(path) ? "video/webm" : "video/mp4";
 }
+
+// ok.ru escribe en su pagina las calidades que tiene; es el unico donde se ha visto 1080p. De los demas no
+// se sabe sin abrir el video: casi todos dan 720p, y uqload suele quedarse en 360p.
+const OK_HEIGHTS = { ultra: 2160, quad: 1440, full: 1080, hd: 720, sd: 480, low: 360, lowest: 240, mobile: 144 };
+function okHeight(html) {
+  const names = [...html.matchAll(/name\\?(?:"|&quot;):\\?(?:"|&quot;)([a-z]+)\\?(?:"|&quot;)/g)].map((m) => OK_HEIGHTS[m[1]] || 0);
+  return Math.max(0, ...names) || undefined;
+}
+const expectedHeight = ({ host, height }) => height || (host === "uqload.vc" ? 360 : 720);
 
 const DELETED = /no longer available|has been deleted|can't find the (?:file|video)/i;
 
@@ -1302,14 +1311,22 @@ export const resolve = guarded(async (ref) => {
   const found = await (isMovie ? movieServers(ref) : episodeServers(ref));
   if (!found.size) throw failure("noEpisode", "capitulo sin enlaces: " + ref);
 
-  const servers = [...found.values()].filter((s) => SERVERS.includes(s.host))
-    .sort((a, b) => isSpanish(b) - isSpanish(a) || serverRank(a.host) - serverRank(b.host) || SERVERS.indexOf(a.host) - SERVERS.indexOf(b.host));
+  const servers = [...found.values()].filter((s) => SERVERS.includes(s.host)).map((s) => ({ ...s }));
   const hosts = [...new Set([...found.values()].map((s) => s.host))].join(", ");
   if (!servers.length) throw failure(isMovie ? "rotating" : "unsupported", "sin servidor compatible: " + hosts);
   // Se leen todos a la vez para no ofrecer como copia un archivo borrado.
   const pages = new Map(servers.map((s) => [s.url, readServer(s.url)]));
   const deleted = new Set();
   for (const [url, page] of pages) page.catch(() => deleted.add(url));
+  await Promise.all(servers.filter((s) => s.host === "ok.ru").map(async (s) => {
+    s.height = okHeight(await pages.get(s.url).catch(() => ""));
+  }));
+  // Primero el español, luego los que no acaban de fallar, y entre ellos el de mas calidad. Solo ordena:
+  // hay titulos viejos que no pasan de 480p o 360p. A igual resolucion gana voe, que comprime menos el video.
+  const failed = ({ host }) => serverRank(host) === 2;
+  const isVoe = ({ host }) => host === "voe.sx";
+  servers.sort((a, b) => isSpanish(b) - isSpanish(a) || failed(a) - failed(b) || expectedHeight(b) - expectedHeight(a)
+    || isVoe(b) - isVoe(a) || serverRank(a.host) - serverRank(b.host) || SERVERS.indexOf(a.host) - SERVERS.indexOf(b.host));
   let captures = 0;
   let background = false;
   let notice = "deleted";
@@ -1321,12 +1338,14 @@ export const resolve = guarded(async (ref) => {
       const stream = await resolveServer(url, pages.get(url));
       noteServer(host, true);
       if (!background) await tryKeepPlace("started", ref);
+      // Si la conexion va lenta, Kino pasa solo a una copia cuyo nombre diga una calidad menor: la calidad
+      // no se escribe en las copias de otro idioma, para que no cambie el audio sin avisar.
       return {
         ...stream,
         label,
         alternatives: [
           ...(stream.alternatives || []).map((copy) => ({ ...copy, label })),
-          ...servers.slice(i + 1).filter((s) => !deleted.has(s.url)).map((s) => ({ label: serverLabel(s), ref: `${ref}|${s.url}` })),
+          ...servers.slice(i + 1).filter((s) => !deleted.has(s.url)).map((s) => ({ label: serverLabel(s.lang === server.lang ? s : { ...s, height: 0 }), ref: `${ref}|${s.url}` })),
         ].slice(0, 8),
       };
     } catch (e) {

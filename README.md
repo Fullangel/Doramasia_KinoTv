@@ -27,7 +27,7 @@
 - **Buscador** de series y películas.
 - **Categorías** por género, para doramas y películas, y títulos en emisión.
 - **Fichas completas:** sinopsis, géneros, temporadas y capítulos disponibles.
-- **Varios servidores de video:** si uno falla, el plugin prueba el siguiente. El menú Servidor indica el idioma del audio de cada uno.
+- **Varios servidores de video:** si uno falla, el plugin prueba el siguiente. Entre los del mismo idioma empieza por el de mejor calidad (1080p si lo hay, luego 720p). El menú Servidor indica el idioma del audio de cada uno y, cuando se conoce, su calidad.
 
 No pide cuenta ni necesita configuración.
 

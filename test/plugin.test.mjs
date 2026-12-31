@@ -212,11 +212,11 @@ test("el buscador no lista peliculas sin estrenar", async () => {
 });
 
 // Un capitulo con un servidor que necesita el navegador y otro que trae el video en su HTML.
-function chapterKino(links, capture) {
+function chapterKino(links, capture, okNames = [], storage) {
   const noted = [];
   const body = sitePage({ initialLinks: links.map(([lang, url]) => ({ lang, link: shortLink(url) })) });
-  const okPage = 'hlsManifestUrl":"https://cdn.example/video.m3u8"';
-  fakeKino({ other: async (url) => ({ body: url.includes("/capitulos/") ? body : url.includes("ok.ru") ? okPage : "" }) });
+  const okPage = 'hlsManifestUrl":"https://cdn.example/video.m3u8"' + okNames.map((n) => `{\\&quot;name\\&quot;:\\&quot;${n}\\&quot;}`).join();
+  fakeKino({ storage, other: async (url) => ({ body: url.includes("/capitulos/") ? body : url.includes("ok.ru") ? okPage : "" }) });
   kino.browser.capture = capture || (async (url) => ({ media: [{ url: url + "/v.m3u8", headers: {} }] }));
   kino.progress = { get: async () => null, set: async (p) => void noted.push(p) };
   return noted;
@@ -228,6 +228,37 @@ test("el audio en español va primero y cada servidor dice su idioma", async () 
   assert.equal(stream.label, "Latino · ok.ru");
   assert.deepEqual(stream.alternatives.map((a) => a.label), ["Coreano · voe.sx", "uqload.vc"]);
   assert.equal(noted.length, 1);
+});
+
+test("a igual idioma va primero la mejor calidad", async () => {
+  const links = [["13109", "https://voe.sx/e/a"], ["13109", "https://uqload.vc/e/c"], ["13109", "https://ok.ru/videoembed/1"]];
+  const labels = async (names, storage) => {
+    chapterKino(links, undefined, names, storage);
+    const stream = await (await load()).resolve("uno-1x4");
+    return [stream.label, ...stream.alternatives.map((a) => a.label)].map((l) => l.replace("Coreano · ", ""));
+  };
+  assert.deepEqual(await labels(["sd", "hd", "full"]), ["ok.ru · 1080p", "voe.sx", "uqload.vc"]);
+  assert.deepEqual(await labels(["low", "sd"]), ["voe.sx", "ok.ru · 480p", "uqload.vc"]);
+  // Que uqload funcionara la ultima vez no lo pone por delante de uno con mas calidad.
+  assert.deepEqual(await labels(["hd"], new Map([["server:uqload.vc", "ok"]])), ["voe.sx", "ok.ru · 720p", "uqload.vc"]);
+  // Entre los de 720p va primero voe, aunque el ultimo que funciono sea otro, salvo que acabe de fallar.
+  assert.deepEqual(await labels(["hd"], new Map([["server:ok.ru", "ok"]])), ["voe.sx", "ok.ru · 720p", "uqload.vc"]);
+  assert.deepEqual(await labels(["hd"], new Map([["server:voe.sx", "fail"]])), ["ok.ru · 720p", "uqload.vc", "voe.sx"]);
+  // Uno que acaba de fallar espera, aunque tenga 1080p.
+  assert.deepEqual(await labels(["full"], new Map([["server:ok.ru", "fail"]])), ["voe.sx", "uqload.vc", "ok.ru · 1080p"]);
+});
+
+test("un titulo viejo que solo esta en 480p o 360p se reproduce igual", async () => {
+  for (const [names, height] of [[["low", "sd"], 480], [["low"], 360]]) {
+    chapterKino([["13109", "https://ok.ru/videoembed/1"]], undefined, names);
+    assert.equal((await (await load()).resolve("uno-1x4")).label, `Coreano · ok.ru · ${height}p`);
+  }
+});
+
+test("el idioma manda sobre la calidad, y no se anuncia la de otro idioma", async () => {
+  chapterKino([["13109", "https://ok.ru/videoembed/1"], ["38", "https://voe.sx/e/a"]], undefined, ["full"]);
+  const stream = await (await load()).resolve("uno-1x4");
+  assert.deepEqual([stream.label, stream.alternatives[0].label], ["Latino · voe.sx", "Coreano · ok.ru"]);
 });
 
 test("una comprobacion en segundo plano no toca Seguir viendo", async () => {
