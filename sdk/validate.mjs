@@ -21,7 +21,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { checkOutput, checkSettingsOutput, contract, englishCoverage, fetchAnyHost, isScreenOnlyConsumer, isStandaloneSet, kb, maskSetPasswords, prepareNote, prepareWarnings, resolveAheadOf, statusHide, requiredExports, validateManifest, validateManifestWithoutEnhancements } from "./contract.mjs";
+import { checkOutput, checkSettingsOutput, contract, englishCoverage, fetchAnyHost, isScreenOnlyConsumer, isStandaloneSet, kb, maskSetPasswords, parseHomeSections, prepareNote, prepareWarnings, resolveAheadOf, statusHide, requiredExports, validateManifest, validateManifestWithoutEnhancements } from "./contract.mjs";
 import { resolvePalette } from "./palette.mjs";
 import { protocolBlocks, protocolWarnings } from "./protocol.mjs";
 import { resolveAppTheme } from "./appthemes.mjs";
@@ -29,7 +29,7 @@ import { decodeCipherKey } from "./seal.mjs";
 import { createKino, signingLane } from "./kino-shim.mjs";
 import { kitPanelPress } from "./kit-call.mjs";
 import { loadPlugin, missingGlobalLines, scanMissingGlobals } from "./sandbox.mjs";
-import { call, callMeta, callPanel, markLiveSearch, metaQueryForItem, panelRequest, parseArgs, resolveFirstLiveRef, signExportProblem, unmarkedSearchNote } from "./run.mjs";
+import { call, callMeta, callPanel, markLiveSearch, metaManyArg, metaManyLine, metaQueryForItem, panelRequest, parseArgs, resolveFirstLiveRef, signExportProblem, unmarkedSearchNote } from "./run.mjs";
 import { loadPlaylist } from "./live-playlist.mjs";
 import { checkPanelOutput, langOf, PANEL_EXTRA_ICONS, PANEL_ICONS, PANEL_ICON_DEFAULT, panelIconKnown, panelIconProblem, settingsLayout } from "./panel.mjs";
 import { parseSlotFrame, slotActionRequest, slotContext } from "./slot.mjs";
@@ -87,6 +87,8 @@ export function consentLines(m, { authorFingerprint = null } = {}) {
   if (m.capabilities.includes(contract.kinoJobs.capability)) line(((m.jobs || []).some((j) => j.perProfile) ? contract.kinoJobs.consentLinePerProfile : contract.kinoJobs.consentLine).es, true);
   // apiVersion 14 "ai" (PluginConsent.extraLines, Task 8r): what it sends leaves the device for a third-party AI service: red.
   if (m.capabilities.includes(contract.kinoAi.capability)) line(contract.kinoAi.consentLine.es, true);
+  // apiVersion 44 "aiProvider": it receives what the person asks and watched: red.
+  if (m.capabilities.includes(contract.aiProvider.capability)) line(contract.aiProvider.consentLine.es, true);
   // apiVersion 15 "identity" (PluginConsent.extraLines): who the person is on Telegram may leave the device: red.
   // apiVersion 31 "manage" (PluginConsent.extraLines): updates of the author's plugins install with no sheet: red. Kino names the
   // GitHub owner the manager was installed from; the kit, the manifest's author.
@@ -332,6 +334,46 @@ export function resolveAheadNote() {
 export function catalogLargeNote() {
   const L = contract.catalog.large;
   return `catalogLarge: Kino ${contract.additiveFromApp["manifest.catalogLarge"]} or later lets kino.catalog hold ${L.maxItems.toLocaleString("en-US")} items and ${L.maxDbBytes / 1048576} MiB (instead of ${contract.catalog.maxItems.toLocaleString("en-US")} and ${contract.catalog.maxDbBytes / 1048576} MiB), and refuses an upsert with limit while the device has less than ${L.minFreeBytes / 1048576} MiB free. An older Kino ignores the field: there the normal limits apply, so handle a limit error`;
+}
+
+/**
+ * "trailerByIds" (contract.manifest.trailerByIds, additive): the app never refuses a plugin over it, so what it leaves out of the
+ * list, and a list that does nothing for want of the `trailer` capability, are warnings here. [raw] is the manifest as written,
+ * [m] as validateManifest read it, its enhancements included.
+ */
+export function trailerByIdsWarnings(raw, m) {
+  const T = contract.manifest.trailerByIds, v = raw?.trailerByIds;
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || !v.length || !v.every((id) => T.values.includes(id))) return [`trailerByIds: ${T.badMessage}`];
+  return m.capabilities.includes(T.requires) ? [] : [`trailerByIds: ${T.needsTrailerMessage}`];
+}
+
+/** What a `"trailerByIds"` that counts means for the author: when Kino asks and with what, and what an older Kino does. */
+export function trailerByIdsNote() {
+  const T = contract.manifest.trailerByIds;
+  return `trailerByIds: Kino ${contract.additiveFromApp["manifest.trailerByIds"]} or later also calls trailer({ type, ids }) for a title another plugin listed, when the person asks for its trailer and its own plugin has none; ids holds only the ids you list, answer null for a title you do not know, and all the plugins asked share ${T.totalMs / 1000} s. For your own titles it is trailer(ref), as always. An older Kino ignores the field`;
+}
+
+/**
+ * What Kino leaves out of the `homeSections` in effect (the newest enhancement's that carries them, else the manifest's own): it only
+ * logs it, so it is a warning here, like a list the plugin's own apiVersion ignores. [raw] is the manifest as written, [m] as
+ * validateManifest read it.
+ */
+export function homeSectionsWarnings(raw, m) {
+  const H = contract.homeSections, field = H.manifest.field;
+  if (m.capabilities.includes(H.capability)) {
+    const block = [...m.enhancementsApplied].reverse().find((k) => raw.enhancements[String(k)][field] !== undefined);
+    return parseHomeSections(block === undefined ? raw[field] : raw.enhancements[String(block)][field], m.capabilities).leftOut;
+  }
+  if (raw[field] === undefined) return [];
+  return [`"${field}" needs apiVersion ${H.apiVersion} (Kino ${H.fromApp}): at apiVersion ${m.apiVersion} Kino ignores it. Put it in "enhancements": { "${H.apiVersion}": { "capabilities": ["${H.capability}"], "${field}": [ … ] } } or raise apiVersion`];
+}
+
+/** What `homeSections` means for the author: who puts them in the Home, what the call gets and how to see one. */
+export function homeSectionsNote(m) {
+  const H = contract.homeSections, [first] = m.homeSections;
+  const names = m.homeSections.map((s) => (s.cover ? `${s.id} (a cover)` : s.id)).join(", ");
+  return `homeSections: the phone's Home offers ${names} in its editor, in the tabs each one names, and shows none until the person adds it. ${H.exports.render}({ ${H.requestFields.join(", ")} }) answers { ${H.answerFields.join(", ")} } or null within ${H.limits.callTimeoutMs / 1000} s and is told nothing of the person. An older Kino ignores them. Try it: node sdk/run.mjs <this folder> ${H.exports.render} ${first.id} --tab ${first.tabs[0]}`;
 }
 
 /** The tracking consent line for [hosts], as the app's Tracking.consentLine builds it (`.invalid` placeholders left out). */
@@ -702,6 +744,11 @@ export async function validate(dirArg, { run = null, args = [], config = {}, rep
   warnings.push(...resolveAheadWarnings(rawManifest, m));
   if (m.resolveAhead) notes.push(resolveAheadNote());
   if (m.catalogLarge === true) notes.push(catalogLargeNote());
+  // "trailerByIds": like resolveAhead, what the app leaves out is said loudly and what counts is explained.
+  warnings.push(...trailerByIdsWarnings(rawManifest, m));
+  if (m.trailerByIds.length && m.capabilities.includes(contract.manifest.trailerByIds.requires)) notes.push(trailerByIdsNote());
+  warnings.push(...homeSectionsWarnings(rawManifest, m));
+  if (m.homeSections?.length) notes.push(homeSectionsNote(m));
   if (m.browser) {
     notes.push(m.browserPages
       ? "kino.browser.capture and kino.browser.page only work in the app (a hidden WebView); here they answer browser_unavailable, so test on a device. Kino never solves captchas: a page that asks to confirm a human is there answers blocked"
@@ -827,7 +874,7 @@ export async function validate(dirArg, { run = null, args = [], config = {}, rep
   if ((m.capabilities || []).includes(contract.kinoAi.capability)) {
     // Task 8r: what the AI is and is not, so the author treats the reply as untrusted data and keeps a fallback.
     const A = contract.kinoAi;
-    notes.push(`ai: kino.ai.ask sends your prompt to a third-party AI (Kilo) and answers { ok, text, model } or { ok: false, error } (never throws); only after the person's own press (${A.fromFunctions.join(", ")}) or from your scheduled job; ${A.limits.perMinute} a minute, ${A.limits.perDay} a day, one at a time, ${A.limits.timeoutMs / 1000} s. The reply is untrusted: a prompt can be injected through what you send, so validate every field and never execute or follow it; json: true only asks for JSON. Tell the person in your own UI what you send. The person may refuse it or switch it off: keep a fallback. The kit answers canned text: KINO_AI_REPLY=..., KINO_AI_ERROR=<code>, KINO_AI_REVOKED=1`);
+    notes.push(`ai: kino.ai.ask sends your prompt to Kino's AI (a third-party service) and answers { ok, text, model } or { ok: false, error } (never throws); only after the person's own press (${A.fromFunctions.join(", ")}) or from your scheduled job; ${A.limits.perMinute} a minute, ${A.limits.perDay} a day, one at a time, ${A.limits.timeoutMs / 1000} s. The reply is untrusted: a prompt can be injected through what you send, so validate every field and never execute or follow it; json: true only asks for JSON. Tell the person in your own UI what you send. The person may refuse it or switch it off: keep a fallback. The kit answers canned text: KINO_AI_REPLY=..., KINO_AI_ERROR=<code>, KINO_AI_REVOKED=1`);
   }
   if ((m.capabilities || []).includes(contract.kinoIdentity.capability)) {
     // apiVersion 15: what the identity is and is not, so the author's server verifies the token and never trusts the id alone.
@@ -905,6 +952,14 @@ export async function validate(dirArg, { run = null, args = [], config = {}, rep
         if (refusal) problems.push(`${m.screen.iconFile}: ${refusal}`);
       }
     }
+    // apiVersion 44 fonts: Kino installs the plugin without a file that fails these, and its texts are then in Kino's letter.
+    for (const f of m.screen.fonts ?? []) {
+      const file = join(dir, f.path), max = contract.manifest.screen.fonts.maxBytes;
+      if (!existsSync(file)) { problems.push(`${f.path}: not found on disk (declared in screen.fonts)`); continue; }
+      const b = readFileSync(file), sha256 = createHash("sha256").update(b).digest("hex");
+      if (b.length > max) problems.push(`${f.path}: ${b.length} bytes is over the ${max} Kino accepts for a font: trim it to the letters you use`);
+      else if (b.length !== f.bytes || sha256 !== f.sha256) problems.push(`${f.path}: size or sha256 differs from screen.fonts: this file is "bytes": ${b.length}, "sha256": "${sha256}"`);
+    }
     // The screen's own timers: Kino drops a bad one (never refuses the plugin) and says so in the plugin's log.
     if (m.screen.every !== undefined) for (const line of checkScreenTimers(m.screen.every).dropped) notes.push(`screen.every: Kino logs ${line}`);
     if (m.screen.web) problems.push(...webFilesProblems(dir, m.screen.web, notes));
@@ -971,6 +1026,8 @@ export async function validate(dirArg, { run = null, args = [], config = {}, rep
         }
       }
     }
+    const homeEvent = contract.homeSections.exports.event;
+    if (m.homeSections?.length && typeof plugin[homeEvent] !== "function") notes.push(`the plugin doesn't export ${homeEvent}: right while every tap of its Home sections is a go or a ui; an event there does nothing`);
     // The player panel (`--run panel <ref> [tab]`): either format, read as the app reads it (Task 8i: a screen-format result's
     // tree with the panel's limits, any other result as the legacy panel).
     if ((run === contract.playerSlot.exports.slot || run === contract.playerSlot.exports.action) && !problems.length) {
@@ -1003,11 +1060,12 @@ export async function validate(dirArg, { run = null, args = [], config = {}, rep
       const runnable = new Set([...m.capabilities, ...contract.capabilities.anyPluginExports, ...m.capabilities.flatMap((c) => [...(contract.capabilities.exports[c] || []), ...(contract.capabilities.optionalExports[c] || [])])]);
       if (!runnable.has(run)) problems.push(`"${run}" isn't in the manifest's capabilities`);
       else {
-        const checkedOut = checkOutput(run, await call(plugin, run, args), m, servers, { migrateInput: run === "migrate" ? JSON.parse(args[0] || "null") : null });
+        const checkedOut = checkOutput(run, await call(plugin, run, args), m, servers, { migrateInput: run === "migrate" ? JSON.parse(args[0] || "null") : null, titles: run === contract.output.meta.many.export ? metaManyArg(args).titles.length : 0 });
         output = checkedOut.value;
         drops.push(...checkedOut.drops);
         // meta's null (or an answer with nothing usable) is "not a title I know": no failure, the page keeps TMDB's.
         if (run === "meta") notes.push(output === null ? `meta: no answer (${checkedOut.noAnswer})` : `meta: Kino keeps ${keptMetaFields(output).join(", ")}`);
+        if (run === contract.output.meta.many.export) notes.push(metaManyLine(output));
         // A listed title's info page asks the meta plugins about it by its ids: ask this one about the first such title.
         if (["search", "browse", "home"].includes(run) && m.capabilities.includes("meta") && typeof plugin.meta === "function") {
           const r = await metaForFirstTitle(plugin, output, m, servers);

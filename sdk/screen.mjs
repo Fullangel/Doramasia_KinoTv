@@ -242,6 +242,13 @@ export function responsive(type) {
   return new Set([...S.styleProps, ...(S.layoutProps[type] || [])]);
 }
 
+/** apiVersion 44: what a text's own `size` may be, in sp (ScreenLimits.MIN_FONT_SIZE, MAX_FONT_SIZE). */
+const FONT_SIZE_MIN = 10;
+const FONT_SIZE_MAX = 96;
+/** apiVersion 44: `#RRGGBB` or `#RRGGBBAA` as the app's ARGB number; else null. */
+const HEX_COLOR = new RegExp(S.drawing.hexPattern);
+const argbOf = (v) => (typeof v === "string" && HEX_COLOR.test(v) ? parseInt((v.slice(7) || "ff") + v.slice(1, 7), 16) : null);
+
 // ---------- org.json-shaped helpers ----------
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -485,16 +492,31 @@ export function fitTableRow(cells, count) {
   return { cells: kept, cuts, dropped };
 }
 
+/**
+ * PluginScreenOutput.Surface: where a tree is drawn. How much it may hold there (maxTitles: of one rail or grid; maxPictures: those
+ * the tree names itself, never a title's poster), what that place never draws (but for `drawnWhenAnchored` with an anchor), what
+ * the log lines call it, and whether it is `quiet`: nothing but the person's own touch calls the plugin there.
+ */
+const SCREEN_SURFACE = {
+  maxDepth: LIMITS.maxDepth, maxNodes: LIMITS.maxNodes, name: "", notDrawn: [], drawnWhenAnchored: [],
+  maxTitles: LIMITS.maxListItems, maxPictures: Infinity, maxAnimated: S.motion.maxAnimated, quiet: false,
+};
+
+/** Why a colour that is no role is dropped; [free]: a hex would do there (apiVersion 44). */
+const notRole = (raw, free) => `is not a color role${free ? " or #RRGGBB" : ""}${colorHint(raw)}`;
+
 /** One reading (a tree, or an answer's dialog): the node budget, the key set and the once-only cut logs. */
 class Reader {
-  // [limits]: the tree's depth and node limits (the screen's, or the player panel's: Task 8i) and whether it is read for the
-  // panel (its notDrawn widgets dropped).
-  constructor(lang, widgets, log, allowSeries = true, settings = null, { maxDepth = LIMITS.maxDepth, maxNodes = LIMITS.maxNodes, inPanel = false, apiVersion = contract.manifest.screen.goInstallPlugin.apiVersion, imageRefs = false } = {}) {
+  // [surface]: where the tree is drawn (a screen, the player panel, a Home section): its limits and the widgets dropped there.
+  constructor(lang, widgets, log, allowSeries = true, settings = null, { surface = SCREEN_SURFACE, apiVersion = contract.manifest.screen.goInstallPlugin.apiVersion, imageRefs = false, fonts = null } = {}) {
     this.apiVersion = apiVersion;
+    // The ids of the manifest's screen.fonts (apiVersion 44): what a text's `font` may name; null: this surface draws none.
+    this.fonts = fonts && new Set(fonts);
     this.imageRefs = imageRefs;
-    this.maxDepth = maxDepth;
-    this.maxNodes = maxNodes;
-    this.inPanel = inPanel;
+    this.surface = surface;
+    // The pictures left (surface.maxPictures) and whether running out was logged.
+    this.pictures = surface.maxPictures;
+    this.picturesLogged = false;
     this.allowSeries = allowSeries;
     // The plugin's declared settings (settingsModel; null: unknown), the keys a `settings` node already shows, and whether one
     // showed them all while they were unknown.
@@ -510,7 +532,7 @@ class Reader {
     this.lang = lang;
     this.widgets = widgets;
     this.log = log;
-    this.budget = maxNodes;
+    this.budget = surface.maxNodes;
     this.accepted = 0;
     this.keys = new Set();
     this.depthLogged = false;
@@ -640,12 +662,12 @@ class Reader {
   }
 
   nodeIn(written, depth) {
-    if (depth > this.maxDepth) {
-      if (!this.depthLogged) { this.depthLogged = true; this.log(`screen: deeper than ${this.maxDepth} levels, dropped`); }
+    if (depth > this.surface.maxDepth) {
+      if (!this.depthLogged) { this.depthLogged = true; this.log(`screen: deeper than ${this.surface.maxDepth} levels, dropped`); }
       return null;
     }
     if (this.budget <= 0) {
-      if (!this.nodesLogged) { this.nodesLogged = true; this.log(`screen: more than ${this.maxNodes} nodes, the rest dropped`); }
+      if (!this.nodesLogged) { this.nodesLogged = true; this.log(`screen: more than ${this.surface.maxNodes} nodes, the rest dropped`); }
       return null;
     }
     // The Flutter-style names (Task 8e) read as the older ones: everything below sees only those.
@@ -655,8 +677,8 @@ class Reader {
     if (!WIDGETS.includes(type)) { this.log(`screen: unknown widget "${type.slice(0, 40)}", dropped`); return null; }
     if (!this.widgets.has(type)) { this.log(`screen: widget "${type}" is not drawn by this Kino, dropped`); return null; }
     // Task 15: an anchored pop-up is drawn in the panel after all (a popover inside the drawer).
-    const anchoredHere = (PANEL_SCREEN.drawnWhenAnchored ?? []).includes(type) && typeof opt(o, "anchor") === "string" && ID.test(o.anchor);
-    if (this.inPanel && PANEL_SCREEN.notDrawn.includes(type) && !anchoredHere) { this.log(`screen: ${type} is not available in the player panel, dropped`); return null; }
+    const anchoredHere = this.surface.drawnWhenAnchored.includes(type) && typeof opt(o, "anchor") === "string" && ID.test(o.anchor);
+    if (this.surface.notDrawn.includes(type) && !anchoredHere) { this.log(`screen: ${type} is not available in ${this.surface.name}, dropped`); return null; }
     const drop = (why) => { this.log(`screen: ${type} ${why}, dropped`); return null; };
     if (type === FORM && this.formKey !== null) return drop("inside a form (forms do not nest)");
     if (type === FORM && this.answerBody > 0) return drop("in an answer's pop-up");
@@ -728,14 +750,14 @@ class Reader {
     const hidden = opt(o, "hidden") === true || !visible;
     // Task 15: the properties a family of nodes shares (never per size: a map there was dropped above, logged).
     const shared = this.sharedProps(o, type, passes[0][1], maps);
-    // Task 17: at most maxAnimated animating nodes a screen; the rest drop their animate.
+    // Task 17: at most so many animating nodes a tree (surface.maxAnimated); the rest drop their animate.
     let still = false;
     if (passes.some((p) => p[1].style.animate !== null)) {
       this.animated = this.animated ?? 0;
-      if (this.animated < S.motion.maxAnimated) this.animated++;
+      if (this.animated < this.surface.maxAnimated) this.animated++;
       else {
         still = true;
-        if (!this.animatedLogged) { this.animatedLogged = true; this.log(`screen: more than ${S.motion.maxAnimated} animating nodes, the rest drop their animate`); }
+        if (!this.animatedLogged) { this.animatedLogged = true; this.log(`screen: more than ${this.surface.maxAnimated} animating nodes, the rest drop their animate`); }
       }
     }
     // `onSwipeLeft` / `onSwipeRight` (additive, no apiVersion): shared by every size, read as any action.
@@ -1050,7 +1072,8 @@ class Reader {
         }
         const timeFormat = this.enumOf(o, type, TT.formatField, TT.formats, TT.formats[0]);
         if (time === null && present(o, TT.formatField)) this.log("screen: text timeFormat without a time, ignored");
-        return () => ({ text, variant, maxLines, bold, time, timeFormat });
+        const own = this.fontOf(o);
+        return () => ({ text, variant, maxLines, bold, time, timeFormat, ...own });
       }
       case "image": {
         // With a fallback (Task 7i-1) an image with no url Kino may load is kept: it draws the fallback.
@@ -1065,7 +1088,11 @@ class Reader {
           else inline = o.url;
         }
         let url = inline || screenPicture(o.url, this.imageRefs);
-        if (!url) {
+        // One picture too many is as one Kino cannot load: its fallback, or nothing.
+        if (url && !this.roomForPicture()) {
+          if (!hasFallback) return null;
+          url = "";
+        } else if (!url) {
           if (!hasFallback) return fail("url is not http or https on a public host");
           if (present(o, "url")) this.log("screen: image url is not http or https on a public host, its fallback drawn");
           url = "";
@@ -1074,6 +1101,7 @@ class Reader {
         const alt = t("alt");
         const headers = imageHeaders(o, url, (m) => this.log(m));
         return (k) => {
+          if (k && url) this.pictures--;
           let fallback = null;
           if (k && hasFallback) {
             this.inFallback++;
@@ -1257,10 +1285,11 @@ class Reader {
         const raw = opt(o, "items");
         // Drawn all at once (not lazily): a grid in a scroll, list or pop-up, a rail in a scroll across. A cap of its own.
         const flatHere = type === "titleGrid" ? this.flat > 0 : this.across > 0;
-        const items = Array.isArray(raw) ? this.items(raw, LIMITS.maxListItems, type, flatHere) : [];
-        if (items.length === 0) return fail(`needs 1 to ${LIMITS.maxListItems} valid items`);
+        const most = this.surface.maxTitles;
+        const items = Array.isArray(raw) ? this.items(raw, most, type, flatHere) : [];
+        if (items.length === 0) return fail(`needs 1 to ${most} valid items`);
         // Drawn all at once here, a rail or grid keeps its flat cap: load more stops there too.
-        const paging = this.paging(o, type, flatHere ? LIMITS.maxFlatTitles : LIMITS.maxListItems);
+        const paging = this.paging(o, type, flatHere ? Math.min(LIMITS.maxFlatTitles, most) : most);
         if (type === "titleGrid") {
           const columns = this.int(o, type, "columns", 1, LIMITS.maxGridColumns, TITLE_GRID_COLUMNS);
           const headers = nodeImageHeaders(o, (m) => this.log(m));
@@ -1308,6 +1337,7 @@ class Reader {
         if (!absent(i)) {
           image = screenPicture(i, this.imageRefs) || null;
           if (image === null) this.log("screen: heroCard image is not http or https on a public host, dropped");
+          else if (!this.roomForPicture()) image = null;
         }
         // Additive: a title's logo (a public picture) drawn where the title's text is, when it loads.
         let logo = null;
@@ -1315,9 +1345,13 @@ class Reader {
         if (!absent(lg)) {
           logo = screenPicture(lg, this.imageRefs) || null;
           if (logo === null) this.log("screen: heroCard logo is not http or https on a public host, dropped");
+          else if (!this.roomForPicture(image === null ? 0 : 1)) logo = null;
         }
         const headers = nodeImageHeaders(o, (m) => this.log(m));
-        return (k) => ({ title, text, image, logo, headers, buttons: k ? this.heroButtons(o, depth) : [] });
+        return (k) => {
+          if (k) this.pictures -= [image, logo].filter(Boolean).length;
+          return { title, text, image, logo, headers, buttons: k ? this.heroButtons(o, depth) : [] };
+        };
       }
       case POPUP: {
         const kind = opt(o, "kind");
@@ -1447,8 +1481,11 @@ class Reader {
         const value = stepperNormalize(bounded("value") ?? min ?? 0, min, max, decimals);
         // Typed entry is Kino's digits-only pad: it can only make a whole number of 0 or more.
         const wantsEdit = opt(o, "editable") === true;
-        const editable = wantsEdit && decimals === 0 && min !== null && min >= 0;
-        if (wantsEdit && !editable) this.log("screen: stepper editable needs 0 decimals and a min of 0 or more, ignored");
+        // Where nothing is typed in, a stepper keeps only its buttons.
+        const typedIn = !this.surface.notDrawn.includes("textInput");
+        const editable = wantsEdit && typedIn && decimals === 0 && min !== null && min >= 0;
+        if (wantsEdit && !typedIn) this.log(`screen: stepper editable is not available in ${this.surface.name}, ignored`);
+        else if (wantsEdit && !editable) this.log("screen: stepper editable needs 0 decimals and a min of 0 or more, ignored");
         const onChange = this.actions(opt(o, "onChange"), o, type, "onChange");
         const field = this.fieldProps(o, type, null);
         return () => ({ label, hint, value, min, max, step, decimals, editable, onChange, field });
@@ -1511,6 +1548,7 @@ class Reader {
         if (present(o, "image")) {
           image = screenPicture(o.image, this.imageRefs);
           if (image === "") this.log("screen: avatar image is not http or https on a public host, its initials drawn");
+          else if (!this.roomForPicture()) image = "";
         }
         let text = t("text");
         if (text.length > F.avatarMaxTextChars) { text = text.slice(0, F.avatarMaxTextChars); this.log(`screen: avatar text is over ${F.avatarMaxTextChars} characters, cut`); }
@@ -1529,13 +1567,16 @@ class Reader {
           if (typeof o.backgroundColor === "string" && S.colorRoles.includes(o.backgroundColor)) background = o.backgroundColor;
           else this.log(`screen: avatar backgroundColor ${fmt(o.backgroundColor)} is not a color role${colorHint(o.backgroundColor)}, the default used`);
         }
-        return () => ({ image, text, icon, radius, background, label });
+        return (k) => {
+          if (k && image) this.pictures--;
+          return { image, text, icon, radius, background, label };
+        };
       }
       case "pageView": {
         const F = S.flutterNodes;
         // A page view scrolls across: never inside something that already does (a sideways scroll, a table cell).
         if (this.across > 0 || this.inCell > 0) return fail("inside a sideways scroll or a table cell");
-        const onPageChanged = this.actions(opt(o, "onPageChanged"), o, type, "onPageChanged");
+        let onPageChanged = this.actions(opt(o, "onPageChanged"), o, type, "onPageChanged");
         let autoPlayMs = null;
         if (present(o, "autoPlayMs")) {
           const v = o.autoPlayMs;
@@ -1543,6 +1584,11 @@ class Reader {
           else if (v < F.autoPlayMinMs) { autoPlayMs = F.autoPlayMinMs; this.log(`screen: pageView autoPlayMs ${fmt(v)} is below ${F.autoPlayMinMs}, raised to ${F.autoPlayMinMs}`); }
           else if (v > F.autoPlayMaxMs) { autoPlayMs = F.autoPlayMaxMs; this.log(`screen: pageView autoPlayMs ${fmt(v)} is above ${F.autoPlayMaxMs}, lowered to ${F.autoPlayMaxMs}`); }
           else autoPlayMs = Math.floor(v);
+        }
+        // The turns it makes by itself are nobody's touch.
+        if (this.surface.quiet && autoPlayMs !== null && onPageChanged !== null) {
+          this.log(`screen: pageView onPageChanged beside autoPlayMs is not available in ${this.surface.name}, dropped`);
+          onPageChanged = null;
         }
         let viewportFraction = 1;
         if (present(o, "viewportFraction")) {
@@ -1704,10 +1750,17 @@ class Reader {
     return this.counted("inSlot", () => this.node(raw, depth + 1));
   }
 
+  /** PluginScreenOutput.roomForPicture: whether the tree may name one more picture after [before] of the same node; running out is logged once. */
+  roomForPicture(before = 0) {
+    if (this.pictures > before) return true;
+    if (!this.picturesLogged) { this.picturesLogged = true; this.log(`screen: more than ${this.surface.maxPictures} pictures, the rest dropped`); }
+    return false;
+  }
+
   /** PluginScreenOutput.spend: one node of the budget for an accordion item's header; false (logged once) when it ran out. */
   spend() {
     if (this.budget <= 0) {
-      if (!this.nodesLogged) { this.nodesLogged = true; this.log(`screen: more than ${this.maxNodes} nodes, the rest dropped`); }
+      if (!this.nodesLogged) { this.nodesLogged = true; this.log(`screen: more than ${this.surface.maxNodes} nodes, the rest dropped`); }
       return false;
     }
     this.budget--;
@@ -2008,6 +2061,33 @@ class Reader {
     return t.slice(0, F.maxChars);
   }
 
+  /** PluginScreenOutput.fontOf (apiVersion 44): a text's `font` (one of the manifest's screen.fonts) and its `size`; only what is kept. */
+  fontOf(o) {
+    // A panel is read without the plugin's apiVersion: said first, so it never reads as the plugin's fault.
+    if (!this.fonts) {
+      if (present(o, "font")) this.log(`screen: text font ${fmt(o.font)} is not drawn here, dropped`);
+      return {};
+    }
+    if (this.apiVersion < S.drawing.apiVersion) {
+      if (present(o, "font")) this.log(`screen: text font needs apiVersion ${S.drawing.apiVersion}, dropped`);
+      return {};
+    }
+    const out = {};
+    if (present(o, "font")) {
+      if (typeof o.font === "string" && this.fonts.has(o.font)) out.font = o.font;
+      else this.log(`screen: text font ${fmt(o.font)} is not one of the manifest's screen.fonts, dropped`);
+    }
+    if (present(o, "size")) {
+      const d = typeof o.size === "number" && Number.isFinite(o.size) ? o.size : null;
+      if (d === null) this.log(`screen: text size ${fmt(o.size)} is not a number, dropped`);
+      else if (out.font === undefined) this.log("screen: text size works only with a font, ignored");
+      else {
+        out.size = Math.min(Math.max(d, FONT_SIZE_MIN), FONT_SIZE_MAX);
+        if (out.size !== d) this.log(`screen: text size ${fmt(o.size)} is outside ${FONT_SIZE_MIN}..${FONT_SIZE_MAX}, clamped`);
+      }
+    }
+    return out;
+  }
   cardSize(o, type) { return this.enumOf(o, type, "size", S.cardSizes, "medium"); }
 
   /** PluginScreenOutput.paging: load more, `onEndReached` {event, arg} (else dropped, logged), `loadingMore` and `done`. */
@@ -2318,10 +2398,16 @@ class Reader {
       }
       return Math.round(d * 100) / 100;
     };
+    // apiVersion 44: free colours. Below it a hex is what it always was, no colour role.
+    const D = S.drawing;
+    const free = this.apiVersion >= D.apiVersion;
+    let tint = null;
     const color = () => {
       if (!present(o, "color")) return null;
       if (typeof o.color === "string" && S.colorRoles.includes(o.color)) return o.color;
-      this.log(`screen: ${type} color ${fmt(o.color)} is not a color role${colorHint(o.color)}, dropped`);
+      const argb = free ? argbOf(o.color) : null;
+      if (argb !== null && D.tintWidgets.includes(type)) tint = argb;
+      else this.log(`screen: ${type} color ${fmt(o.color)} ${argb !== null ? "is not a color role" : notRole(o.color, free)}, dropped`);
       return null;
     };
     const align = () => {
@@ -2403,10 +2489,15 @@ class Reader {
       }
     }
     let background = null;
+    let paint = null;
     if (present(o, "background")) {
-      if (!(typeof o.background === "string" && S.colorRoles.includes(o.background))) this.log(`screen: ${type} background ${fmt(o.background)} is not a color role${colorHint(o.background)}, dropped`);
+      const role = typeof o.background === "string" && S.colorRoles.includes(o.background);
+      const read = role || !free ? null : this.paintOf(o.background, type);
+      if (!role && !free) this.log(`screen: ${type} background ${fmt(o.background)} ${notRole(o.background, free)}, dropped`);
+      else if (!role && read === null) { /* paintOf said why */ }
       else if (!boxy) this.log(`screen: ${type} background works only on a node that draws a box, ignored`);
-      else background = o.background;
+      else if (role) background = o.background;
+      else paint = read;
     }
     const minW = size("minWidth");
     let maxW = size("maxWidth");
@@ -2430,7 +2521,88 @@ class Reader {
       }
     }
     const animate = this.animateOf(o, type, boxy || positioned !== null);
-    return { ...base, span, offset, maxWidthFraction: widthFraction, alignSelf, textAlign, border, elevation, background, minW, maxW, maxH, positioned, opacity, animate };
+    // apiVersion 44: read last, so their lines come last.
+    const gated = (name) => {
+      if (!present(o, name)) return false;
+      if (!free) this.log(`screen: ${type} ${name} needs apiVersion ${D.apiVersion}, dropped`);
+      return free;
+    };
+    const polygon = gated("polygon") ? this.polygonOf(o.polygon, type) : null;
+    let rotate = null;
+    if (gated("rotate")) {
+      const v = o.rotate;
+      const max = D.maxRotate;
+      if (!(typeof v === "number" && Number.isFinite(v))) this.log(`screen: ${type} rotate ${fmt(v)} is not a number, dropped`);
+      else {
+        rotate = Math.min(max, Math.max(-max, v));
+        if (rotate !== v) this.log(`screen: ${type} rotate ${fmt(v)} is outside -${max}..${max}, clamped`);
+      }
+    }
+    let italic = false;
+    if (gated("italic")) {
+      if (typeof o.italic !== "boolean") this.log(`screen: ${type} italic ${fmt(o.italic)} is not true or false, dropped`);
+      else if (o.italic && type !== "text") this.log(`screen: ${type} italic works only on a text, ignored`);
+      else italic = o.italic;
+    }
+    return { ...base, span, offset, maxWidthFraction: widthFraction, alignSelf, textAlign, border, elevation, background, minW, maxW, maxH, positioned, opacity, animate, paint, tint, polygon, rotate, italic };
+  }
+
+  /** PluginScreenOutput.paintOf (apiVersion 44): a `background` that is no role, as a solid or a gradient; null is logged. */
+  paintOf(v, type) {
+    const where = `screen: ${type} background`;
+    const argb = argbOf(v);
+    if (argb !== null) return { type: "solid", argb };
+    if (!(isObj(v) && v.type === "gradient")) { this.log(`${where} ${fmt(v)} ${notRole(v, true)}, dropped`); return null; }
+    const D = S.drawing;
+    const bad = (what) => { this.log(`${where} ${what}, dropped`); return null; };
+    const finite = (n) => typeof n === "number" && Number.isFinite(n);
+    for (const k of Object.keys(v).sort()) if (!D.gradientFields.includes(k)) this.log(`${where}.${k.slice(0, 40)} is not type, colors, angle, stops, center or radius, ignored`);
+    const { min, max } = D.gradientColors;
+    if (!Array.isArray(v.colors) || v.colors.length < min || v.colors.length > max) return bad(`gradient needs ${min} to ${max} colors`);
+    const colors = [];
+    for (const c of v.colors) {
+      const a = argbOf(c);
+      if (a === null) return bad(`gradient color ${fmt(c)} is not #RRGGBB or #RRGGBBAA`);
+      colors.push(a);
+    }
+    let stops = null;
+    if (present(v, "stops")) {
+      const s = v.stops;
+      const rising = Array.isArray(s) && s.length === colors.length && s.every((n, i) => finite(n) && n >= 0 && n <= 1 && (i === 0 || n >= s[i - 1]));
+      if (!rising) return bad("gradient stops are not rising numbers from 0 to 1, one per color");
+      stops = [...s];
+    }
+    let angle = 180;
+    if (present(v, "angle")) {
+      if (!finite(v.angle)) return bad(`gradient angle ${fmt(v.angle)} is not a number`);
+      angle = ((Math.round(v.angle % 360) % 360) + 360) % 360;
+    }
+    let center = null;
+    if (present(v, "center")) {
+      const c = v.center;
+      if (!(Array.isArray(c) && c.length === 2 && c.every(finite))) return bad("gradient center is not [x, y]");
+      center = c.map((n) => Math.min(1, Math.max(0, n)));
+      if (center[0] !== c[0] || center[1] !== c[1]) this.log(`${where} gradient center is outside 0..1, clamped`);
+    }
+    let radius = null;
+    if (present(v, "radius")) {
+      if (!finite(v.radius)) return bad(`gradient radius ${fmt(v.radius)} is not a number`);
+      radius = Math.min(D.maxRadius, Math.max(0, v.radius));
+      if (radius !== v.radius) this.log(`${where} gradient radius ${fmt(v.radius)} is outside 0..${D.maxRadius}, clamped`);
+    }
+    return { type: "gradient", colors, angle, stops, center, radius };
+  }
+
+  /** PluginScreenOutput.polygonOf (apiVersion 44): `[[x, y], ...]` as fractions of the box, clamped; null is logged. */
+  polygonOf(v, type) {
+    const D = S.drawing;
+    if (!D.polygonWidgets.includes(type)) { this.log(`screen: ${type} polygon works only on a box or an image, ignored`); return null; }
+    const { min, max } = D.polygonPoints;
+    const point = (p) => Array.isArray(p) && p.length === 2 && p.every((n) => typeof n === "number" && Number.isFinite(n));
+    if (!(Array.isArray(v) && v.length >= min && v.length <= max && v.every(point))) { this.log(`screen: ${type} polygon is not ${min} to ${max} points [x, y], dropped`); return null; }
+    const out = v.map((p) => p.map((n) => Math.min(1, Math.max(0, n))));
+    if (out.some((p, i) => p[0] !== v[i][0] || p[1] !== v[i][1])) this.log(`screen: ${type} polygon is outside 0..1, clamped`);
+    return out;
   }
 
   /** PluginScreenOutput.animateOf (Task 17): `{ duration?, curve? }` on a box or a positioned child; clamped or defaulted, logged. */
@@ -2514,11 +2686,14 @@ class Reader {
       if (width !== v) this.log(`screen: ${type} border.width ${fmt(v)} is outside 0..${B.maxWidth}, clamped`);
     }
     let color = null;
+    let argb = null;
     if (present(b, "color")) {
+      const free = this.apiVersion >= S.drawing.apiVersion;
       if (typeof b.color === "string" && S.colorRoles.includes(b.color)) color = b.color;
-      else this.log(`screen: ${type} border.color ${fmt(b.color)} is not a color role${colorHint(b.color)}, the default used`);
+      else if (free && argbOf(b.color) !== null) argb = argbOf(b.color);
+      else this.log(`screen: ${type} border.color ${fmt(b.color)} ${notRole(b.color, free)}, the default used`);
     }
-    return { width, color };
+    return argb === null ? { width, color } : { width, color, argb };
   }
 
   // ---- actions ----
@@ -2792,6 +2967,8 @@ class Reader {
     if (k === "addShortcut") return v === true ? { addShortcut: true } : bad("must be true");
     // Additive, no apiVersion gate: Kino's own 18+ code prompt; only the person's own tap honours it.
     if (k === "adultUnlock") return v === true ? { adultUnlock: true } : bad("must be true");
+    // Additive: the app the installed manifest declares, never one the answer names; only the person's own tap honours it.
+    if (k === "updateResolver") return v === true ? { updateResolver: true } : bad("must be true");
     if (k === "section" || k === "categories" || k === "close" || k === "syncProvider" || k === "searchScreen") return v === true ? { [k]: true } : bad("must be true");
     if (!isObj(v)) return bad("is not an object");
     if (k === "search") {
@@ -2932,7 +3109,7 @@ function node(type, fields, common) {
  * the widget names this Kino draws (default: all of them). [settings]: the manifest's `settings` (a field's `bind` and a
  * `settings` node's `keys` are checked against them; absent: only their shape is checked).
  */
-export function checkScreenTree(value, lang = "es", widgets = WIDGETS, { allowSeries = true, settings, apiVersion, imageRefs = false } = {}) {
+export function checkScreenTree(value, lang = "es", widgets = WIDGETS, { allowSeries = true, settings, apiVersion, imageRefs = false, fonts = [] } = {}) {
   const dropped = [];
   const v = wire(value);
   let every = [];
@@ -2940,7 +3117,7 @@ export function checkScreenTree(value, lang = "es", widgets = WIDGETS, { allowSe
   let layout = SCREEN_LAYOUT.values[0];
   const tree = cappedLog((line) => dropped.push(line), "screen", (capped) => {
     if (!isObj(v)) { capped("screen: the tree is not a JSON object"); return null; }
-    const root = new Reader(lang, new Set(widgets ?? WIDGETS), capped, allowSeries, settingsModel(settings), { apiVersion, imageRefs }).node(v, 1);
+    const root = new Reader(lang, new Set(widgets ?? WIDGETS), capped, allowSeries, settingsModel(settings), { apiVersion, imageRefs, fonts }).node(v, 1);
     // The root's timers, read after the tree (PluginScreenOutput.frame): their lines come last; then its layout (Task 14).
     if (root !== null) {
       every = timersOf(opt(v, "every"), capped);
@@ -3043,13 +3220,13 @@ export { EMPTY_ANSWER };
  * The app's `PluginScreenOutput.answer`: `{ answer, dropped }`. `null` is the empty answer, anything but an object is null
  * (logged). [settings]: the manifest's `settings`, which the answer's `config` may write (absent: every key dropped).
  */
-export function checkScreenAnswer(value, lang = "es", { allowSeries = true, settings, timer = false, dismiss = false, apiVersion, imageRefs = false } = {}) {
+export function checkScreenAnswer(value, lang = "es", { allowSeries = true, settings, timer = false, dismiss = false, apiVersion, imageRefs = false, fonts = [] } = {}) {
   const dropped = [];
   const v = wire(value);
   let answer = cappedLog((line) => dropped.push(line), "screen", (capped) => {
     if (v === null) return { ...EMPTY_ANSWER };
     if (!isObj(v)) { capped("screen: the answer is not a JSON object"); return null; }
-    return answerOf(v, lang, capped, allowSeries, settingsModel(settings), apiVersion, imageRefs);
+    return answerOf(v, lang, capped, allowSeries, settingsModel(settings), apiVersion, imageRefs, fonts);
   });
   // A timer's tick (PluginScreenOutput.forTimer): its pop-ups, focus, go and route are dropped, each said.
   if (timer && answer !== null) answer = forTimer(answer, (line) => dropped.push(line));
@@ -3111,9 +3288,9 @@ function configOf(raw, settings, log) {
   return any ? out : null;
 }
 
-function answerOf(o, lang, log, allowSeries = true, settings = null, apiVersion = undefined, imageRefs = false) {
+function answerOf(o, lang, log, allowSeries = true, settings = null, apiVersion = undefined, imageRefs = false, fonts = null) {
   for (const k of Object.keys(o).sort()) if (!ANSWER_KEYS.includes(k)) log(`screen: answer.${k.slice(0, 40)} is not an answer field, ignored`);
-  const reader = new Reader(lang, new Set(WIDGETS), log, allowSeries, settings, { apiVersion, imageRefs });
+  const reader = new Reader(lang, new Set(WIDGETS), log, allowSeries, settings, { apiVersion, imageRefs, fonts });
   let state = null;
   const s = opt(o, "state");
   if (absent(s)) state = null;
@@ -3262,6 +3439,10 @@ function routeOf(raw, log) {
 
 /** contract.output.panel.screen: the screen-format panel's limits and fields. */
 export const PANEL_SCREEN = contract.output.panel.screen;
+const PANEL_SURFACE = {
+  ...SCREEN_SURFACE, maxDepth: PANEL_SCREEN.maxDepth, maxNodes: PANEL_SCREEN.maxNodes, name: "the player panel",
+  notDrawn: PANEL_SCREEN.notDrawn, drawnWhenAnchored: PANEL_SCREEN.drawnWhenAnchored,
+};
 const NO_EVERY = "panel: every is not available in the player panel (refreshMs is its periodic call), dropped";
 const LAYOUT_ON_ROOT = "panel: layout belongs on the panel result beside root, the root's is ignored";
 
@@ -3306,7 +3487,7 @@ export function checkPanelScreen(value, lang = "es", { allowSeries = true, setti
     if (has(raw, "every")) capped(NO_EVERY);
     // Task 14: a panel's layout sits on the result, beside root (a screen's sits on its root object).
     if (has(raw, SCREEN_LAYOUT.field)) capped(LAYOUT_ON_ROOT);
-    const root = new Reader(lang, new Set(WIDGETS), capped, allowSeries, settingsModel(settings), { maxDepth: PANEL_SCREEN.maxDepth, maxNodes: PANEL_SCREEN.maxNodes, inPanel: true }).node(raw, 1);
+    const root = new Reader(lang, new Set(WIDGETS), capped, allowSeries, settingsModel(settings), { surface: PANEL_SURFACE }).node(raw, 1);
     if (root === null) return null;
     // apiVersion 19: a panel has no Back to hold and no Kino bar to merge with (PluginScreenSession.take logs both).
     if (root.type === "scaffold" && root.onBack) capped("screen: scaffold onBack works only on a screen, ignored in a player panel");
@@ -3319,6 +3500,57 @@ export function checkPanelScreen(value, lang = "es", { allowSeries = true, setti
     return { root, title, accent, refreshMs, tabs, tab, layout, ...(player ? { player } : {}) };
   });
   return { panel, dropped };
+}
+
+// ---------- a section or a cover of the phone's Home (apiVersion 44: PluginHomeSections.frame) ----------
+
+/** contract.homeSections: what a Home section's answer may hold. */
+export const HOME_SECTIONS = contract.homeSections;
+const HOME_SURFACE = {
+  ...SCREEN_SURFACE, maxDepth: HOME_SECTIONS.limits.maxDepth, maxNodes: HOME_SECTIONS.limits.maxNodes, name: "a Home section",
+  notDrawn: HOME_SECTIONS.notDrawn, maxTitles: HOME_SECTIONS.limits.maxRowTitles, maxPictures: HOME_SECTIONS.limits.maxImages,
+  maxAnimated: HOME_SECTIONS.limits.maxAnimated, quiet: true,
+};
+/** What draws nothing of its own (PluginHomeSections.draws): a title over a tree of only these would head an empty space. */
+const HOLDERS = ["col", "row", "box", "card", "scroll", "grid", "list", "form", "pageView"];
+const BLANKS = ["spacer", "divider"];
+const draws = (n) => !n.hidden && !BLANKS.includes(n.type) && (!HOLDERS.includes(n.type) || childNodes(n).some(draws));
+
+/**
+ * The app's `PluginHomeSections.frame`: `{ section, dropped }`, `section` = `{ root, ttlMinutes }` of a `homeSection` answer, or
+ * null: nothing to show today (the answer null, with nothing dropped) or nothing that can be shown (said in `dropped`).
+ */
+export function checkHomeSection(value, lang = "es", { allowSeries = true, imageRefs = false } = {}) {
+  const dropped = [];
+  const v = wire(value);
+  const L = HOME_SECTIONS.limits;
+  const section = cappedLog((line) => dropped.push(line), HOME_SECTIONS.exports.render, (capped) => {
+    if (v === null) return null;
+    if (JSON.stringify(v).length > L.maxAnswerChars) { capped(`homeSection: the answer is over ${L.maxAnswerChars} characters, the whole section invalid`); return null; }
+    if (!isObj(v)) { capped("homeSection: the answer is not a JSON object"); return null; }
+    for (const k of Object.keys(v).sort()) {
+      if (!HOME_SECTIONS.answerFields.includes(k) && !HOME_SECTIONS.notRead.includes(k)) capped(`homeSection: ${k.slice(0, 40)} is not a field of a Home section, ignored`);
+    }
+    const raw = opt(v, "root");
+    if (!isObj(raw)) { capped("homeSection: root is not a node, the whole section invalid"); return null; }
+    // A screen writes these on its root object; beside it is as natural here.
+    for (const k of HOME_SECTIONS.notRead) if (has(v, k) || has(raw, k)) capped(`homeSection: ${k} is not available in a Home section, dropped`);
+    const ttlMinutes = homeSectionTtl(opt(v, "ttlMinutes"), capped);
+    const root = new Reader(lang, new Set(WIDGETS), capped, allowSeries, null, { surface: HOME_SURFACE, apiVersion: HOME_SECTIONS.apiVersion, imageRefs }).node(raw, 1);
+    if (root === null) return null;
+    if (!draws(root)) { capped("homeSection: nothing in it is drawn, the whole section invalid"); return null; }
+    return { root, ttlMinutes };
+  });
+  return { section, dropped };
+}
+
+function homeSectionTtl(v, log) {
+  const { minTtlMinutes: least, maxTtlMinutes: most, defaultTtlMinutes: usual } = HOME_SECTIONS.limits;
+  if (absent(v)) return usual;
+  if (typeof v !== "number") { log(`homeSection: ttlMinutes ${fmt(v)} is not a number, ${usual} used`); return usual; }
+  if (v < least) { log(`homeSection: ttlMinutes ${fmt(v)} is below ${least}, raised to ${least}`); return least; }
+  if (v > most) { log(`homeSection: ttlMinutes ${fmt(v)} is above ${most}, lowered to ${most}`); return most; }
+  return Math.trunc(v);
 }
 
 /**
@@ -3947,7 +4179,8 @@ export function checkScreenForm(tree, formKey) {
 
 /**
  * What the kit hands `screen(context)`: `{ state, route, device, size, lang }`, the shapes the app's PluginScreenSession
- * sends: `route` is `{ name, params }` (`"main"` at the root), `size` is `{ widthClass, heightClass, orientation }`, `lang`
+ * sends: `route` is `{ name, params }` (`"main"` at the root), `size` is `{ widthClass, heightClass, orientation }` (run.mjs adds the
+ * `width` and `height` in dp a plugin of apiVersion 44 gets), `lang`
  * is `"es"` or `"en"`, `activeTheme` the id of this plugin's theme active now, else null, `installed` (Kino 0.9.81) `{ "<repo in the manifest's recommends>": true | false }`, `{}` here (run.mjs fills it from the manifest), `insets` (apiVersion 35) `{ top, bottom, left, right }` in dp, all 0 here, `caps` (apiVersion 35) what this Kino draws, `[]` here, `adultsUnlocked` (Kino 1.0.0) whether Kino's own 18+ lock is open, `false` here. [over] is merged over it key by key. State is Kino's: `inputs` holds the value of every input on
  * screen (what the person or the plugin set, else the value the tree shows: the app fills those in per call and never
  * stores them; the kit has no tree yet, so pass them with --state) and `ui` the local operations' results.
@@ -3961,12 +4194,12 @@ export function fakeScreenContext(over = {}) {
   };
 }
 
-/** The `screenEvent` argument: `{ name, arg, value, state, route, device, lang, activeTheme, installed, insets, caps, adultsUnlocked }` (arg and value only when given; insets and caps, apiVersion 35, default to zeros and `[]`; adultsUnlocked to false), as the app sends it. */
-export function fakeScreenEvent(name, { arg, value, state, route, device, lang, activeTheme, installed, insets, caps, adultsUnlocked } = {}) {
+/** The `screenEvent` argument: `{ name, arg, value, state, route, device, lang, activeTheme, installed, insets, caps, adultsUnlocked }` (arg and value only when given, and `size`, which a plugin of apiVersion 44 gets; insets and caps, apiVersion 35, default to zeros and `[]`; adultsUnlocked to false), as the app sends it. */
+export function fakeScreenEvent(name, { arg, value, state, route, device, size, lang, activeTheme, installed, insets, caps, adultsUnlocked } = {}) {
   const base = fakeScreenContext();
   return {
     name, ...(arg !== undefined ? { arg } : {}), ...(value !== undefined ? { value } : {}),
-    state: state ?? base.state, route: route ?? base.route, device: device ?? base.device, lang: lang ?? base.lang, activeTheme: activeTheme ?? base.activeTheme, installed: installed ?? base.installed,
+    state: state ?? base.state, route: route ?? base.route, device: device ?? base.device, ...(size !== undefined ? { size } : {}), lang: lang ?? base.lang, activeTheme: activeTheme ?? base.activeTheme, installed: installed ?? base.installed,
     insets: insets ?? base.insets, caps: caps ?? base.caps, adultsUnlocked: adultsUnlocked ?? base.adultsUnlocked,
   };
 }

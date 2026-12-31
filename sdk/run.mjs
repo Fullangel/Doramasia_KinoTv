@@ -77,9 +77,15 @@
 //   kino.qr.scan needs); a change is not, and its go.titleByIds / go.url is dropped
 //   Both calls get `installed` (Kino 0.9.81): one key per entry of the manifest's "recommends", all false; mark some installed with
 //   --context '{"installed":{"owner/name":true}}' (only declared repos: Kino tells a plugin about no other)
+//   From apiVersion 44 `size` also says width and height in dp (a 412x915 phone, a 960x540 TV): another window with
+//   --context '{"size":{"width":360,"height":640}}'
 //   node sdk/run.mjs [--context '<json>'] [--state '<json>'] [--lang es|en] <plugin dir> screen
 //   node sdk/run.mjs [--context '<json>'] [--state '<json>'] <plugin dir> screenEvent <name> [arg] ['<value json>'] [--trigger tap|change|submit]
 //   --lang en is --context '{"lang":"en"}': the English texts (textEn, labelTextEn...) as Kino in English draws them.
+// A section or a cover of the phone's Home (apiVersion 44, the "homeSections" capability): homeSection prints the tree Kino keeps,
+//   what it dropped and why, for how long it is good and about how tall it is against Kino's limit. --tab is one of the section's own
+//   (its first when left out), --light a light theme (dark when left out), --state what the person changed inside it.
+//   node sdk/run.mjs [--lang es|en] [--state '<json>'] <plugin dir> homeSection <id> [--tab movies] [--light]
 // The plugin protocol (apiVersion 20): a consumer's kino.plugins.call is answered by a provider folder (--provider), and a
 //   provider is tried on its own with `proto`, through the same checks as the app (its argument against "in", strictly; its
 //   answer against "out"; the error codes). A stream's argument is the cursor of its last answer (null the first time):
@@ -104,6 +110,11 @@
 //   node sdk/run.mjs <plugin dir> meta tmdb:1399 series tt0944947         (several ids of one title)
 //   node sdk/run.mjs <plugin dir> meta kitsu:1376 series                  (also sent as the query's `id`, as for a Stremio anime)
 //   node sdk/run.mjs <plugin dir> meta '{"type":"series","ids":{"imdb":"tt0944947","tmdb":1399},"lang":"es"}'
+//   node sdk/run.mjs <plugin dir> metaMany tt0133093 tt0944947 series     (Kino 1.2.0: several titles in one call, as the phone's Home asks)
+// A title's trailer (apiVersion 40, the "trailer" capability): what Kino keeps of the answer, and what its sheet would say. With
+// "trailerByIds" (Kino 1.2.0), another plugin's title is asked about by its ids
+//   node sdk/run.mjs <plugin dir> trailer <ref>
+//   node sdk/run.mjs <plugin dir> trailer '{"type":"movie","ids":{"imdb":"tt0133093"}}'
 // kino.meta and kino.tmdb (Kino 0.9.53, any apiVersion) work in every function above, through the kit's stand-ins:
 //   KINO_META_FIXTURE=<file.json>   kino.meta answers from it ({ "movie:imdb:tt0133093": {...}, "tmdb:1399": {...} }); else null
 //   KINO_TMDB_KEY=<your key>        kino.tmdb asks TMDB with YOUR key where Kino uses its own (a v3 API key or a v4 read
@@ -166,15 +177,18 @@ import { contrast, formatRatio, resolvePalette } from "./palette.mjs";
 import { askImage, askRead, createKino, errorReport, signingLane } from "./kino-shim.mjs";
 import { loadPlugin, missingGlobalLines, scanMissingGlobals } from "./sandbox.mjs";
 import { execFileSync } from "node:child_process";
-import { callerOf, createProtocolCaller, KIT_CALLER, protocolBlocks } from "./protocol.mjs";
+import { aiAnswerOf, callerOf, createProtocolCaller, KIT_CALLER, protocolBlocks } from "./protocol.mjs";
 import { kitPanelPress, kitScreenCall } from "./kit-call.mjs";
 import { actionEvent, checkPanelOutput, contributesLive, contributesPanel, fakeContext, foreignAnswerDrops, foreignContext, foreignEventDetail, gatePlayer, langOf, liveAnswerDrops, liveContext, panelPlayerOf, PLAYER_EVENTS, playerNotice, siftPlayer, TRIGGERS } from "./panel.mjs";
-import { answerFields, checkPanelScreen, checkPanelScreenAnswer, checkScreenAnswer, checkScreenTree, fakePanelScreenContext, fakeScreenContext, fakeScreenEvent, isPanelScreen, LIMITS as SCREEN_LIMITS, PANEL_SCREEN, panelAnswerFields, printScreenTree } from "./screen.mjs";
+import { answerFields, checkHomeSection, checkPanelScreen, checkPanelScreenAnswer, checkScreenAnswer, checkScreenTree, fakePanelScreenContext, fakeScreenContext, fakeScreenEvent, isPanelScreen, LIMITS as SCREEN_LIMITS, PANEL_SCREEN, panelAnswerFields, printScreenTree } from "./screen.mjs";
+import { approxHeight, eventNames, homeSectionContext, PHONE_WIDTH, unheard } from "./home-section.mjs";
 import { channelLines, download, guideFor, keepStart, loadPlaylist, summarisePlaylist, summaryLines } from "./live-playlist.mjs";
 import { jobBudget, jobCaps, jobContext, jobKino, runJob } from "./job.mjs";
 import { createSharedDevices } from "./shared.mjs";
 
-const FUNCTIONS = ["search", "home", "browse", "episodes", "resolve", contract.prepare.export, "migrate", "section", "categories", "subtitles", "track", "segments", "lyrics", "meta", contract.kinoQueue.exports.upNext, contract.kinoHomeWidget.export];
+/** Kino 1.2.0's optional export beside meta: many titles in one call. */
+const META_MANY = contract.output.meta.many.export;
+const FUNCTIONS = ["search", "home", "browse", "episodes", "resolve", contract.prepare.export, "migrate", "section", "categories", "subtitles", "track", "segments", "lyrics", "meta", META_MANY, contract.kinoQueue.exports.upNext, contract.kinoHomeWidget.export, contract.output.trailer.export, contract.aiProvider.export];
 // apiVersion 6's settings form: not capabilities, so no capability check; the app runs them even before a required setting is typed.
 const SETTINGS_FUNCTIONS = ["settingsStatus", "action", "validateSettings"];
 // apiVersion 9's player panel: not capabilities either (the manifest's "panel" decides), and Kino calls them with a context.
@@ -183,6 +197,8 @@ const PANEL_FUNCTIONS = ["panel", "panelAction", "playerEvent"];
 const SCREEN_FUNCTIONS = ["screen", "screenEvent"];
 // apiVersion 23's player slot: the manifest's "slot" block decides, and Kino calls them with a context.
 const SLOT_FUNCTIONS = [contract.playerSlot.exports.slot, contract.playerSlot.exports.action];
+// apiVersion 44's Home sections: the manifest's "homeSections" list decides, and Kino calls it with a context.
+const HOME_SECTION = contract.homeSections.exports.render;
 /** What set off a screen event in the app (ScreenEventKind): the person's tap, a field's change, or a submit. */
 export const SCREEN_EVENT_TRIGGERS = ["tap", "change", "submit"];
 
@@ -205,12 +221,16 @@ const USAGE = "usage: node sdk/run.mjs [--config k=v] [--record f | --replay f] 
   + "       node sdk/run.mjs [--config k=v] <plugin folder> lyrics <title artist [album] [durationMs] | JSON>\n"
   + "       node sdk/run.mjs [--config k=v] <plugin folder> upNext <ref> [title]\n"
   + "       node sdk/run.mjs [--config k=v] <plugin folder> widget\n"
+  + "       node sdk/run.mjs [--config k=v] <plugin folder> trailer <ref | '{\"type\":\"movie\",\"ids\":{\"imdb\":\"tt0133093\"}}'>\n"
+  + "       node sdk/run.mjs [--config k=v] <plugin folder> aiAnswer <prompt | JSON request>\n"
   + "       node sdk/run.mjs [--config k=v] [--raw] <plugin folder> meta <ttID | tmdb:ID | kitsu:ID | mal:ID | anilist:ID | JSON> [movie|series] [more ids] [lang=xx] [id=<source id>]\n"
+  + "       node sdk/run.mjs [--config k=v] [--raw] <plugin folder> metaMany <ttID | tmdb:ID> [movie|series] [more titles] [lang=xx] | JSON\n"
   + "       node sdk/run.mjs [--context '<json>'] <plugin folder> <panel <ref> [tab] | panelAction <ref> <key> <press|change|submit|tab|open> ['<value json>'] ['<values json>'] | playerEvent <ref> <type> ['<detail json>']>\n"
   + "       node sdk/run.mjs [--context '<json>'] [--state '<json>'] --screen <plugin folder> panelAction <ref> <name> <press|change|submit> ['<value json>'] ['<arg>']\n"
   + "       node sdk/run.mjs --foreign <source plugin id>[:<name>] <plugin folder> <panel | panelAction | playerEvent> <ref> ...\n"
   + "       node sdk/run.mjs --live-channel <provider>:<code>[:<name>] <plugin folder> <panel | panelAction> - ...\n"
   + "       node sdk/run.mjs [--context '<json>'] [--state '<json>'] [--lang es|en] <plugin folder> <screen | screenEvent <name> [arg] ['<value json>'] [--trigger tap|change|submit]>\n"
+  + "       node sdk/run.mjs [--state '<json>'] [--lang es|en] <plugin folder> homeSection <id> [--tab <tab>] [--light]   (homeSections: a section or a cover of the phone's Home)\n"
   + "         (screen and screenEvent get `installed`, one key per \"recommends\" entry, all false: --context '{\"installed\":{\"owner/name\":true}}')\n"
   + "       node sdk/run.mjs [--context '<json>'] [--state '<json>'] --provider <folder> <consumer folder> <screen | screenEvent <name> ...>   (plugin protocol: the provider answers kino.plugins.call)\n"
   + "       node sdk/run.mjs [--state '<json>'] --provider <folder> [--cursor '<json>'] <consumer folder> screenEvent protocol <alias>.<stream>   (one poll of the stream, from null or the cursor)\n"
@@ -281,7 +301,7 @@ function fail(message) {
 }
 
 export function parseArgs(argv) {
-  const opts = { config: {}, record: null, replay: null, raw: false, epg: null, live: false, retry: null, within: null, context: null, state: null, device: null, size: null, out: null, screen: false, bare: false, foreign: null, liveChannel: null, trigger: null, providers: [], cursor: undefined, lang: null };
+  const opts = { config: {}, record: null, replay: null, raw: false, epg: null, live: false, retry: null, within: null, context: null, state: null, device: null, size: null, out: null, screen: false, bare: false, foreign: null, liveChannel: null, trigger: null, providers: [], cursor: undefined, lang: null, tab: null, light: false };
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -297,6 +317,12 @@ export function parseArgs(argv) {
     else if (a === "--raw") opts.raw = true;
     else if (a === "--screen") opts.screen = true;
     else if (a === "--bare") opts.bare = true;
+    else if (a === "--light") opts.light = true;
+    else if (a === "--tab") {
+      const t = argv[++i];
+      if (!contract.homeSections.manifest.tabs.includes(t)) throw new Error(`--tab takes ${contract.homeSections.manifest.tabs.join(", ")}`);
+      opts.tab = t;
+    }
     else if (a === "--foreign") {
       // Task 8k: the plugin whose title plays (its public id and name): the context is a contributed panel's.
       const v = argv[++i] || "";
@@ -405,7 +431,7 @@ async function main() {
   if (fn === "notifications") return notificationsCommand(targetArg);
   if (fn === "proto") return protoCommand(targetArg, rest, opts.repo);
   if (opts.cursor !== undefined && !(fn === "screenEvent" && rest[0] === "protocol")) return fail("--cursor only applies to screenEvent protocol <alias>.<stream> (for a provider on its own: proto <door>.<stream> '<cursor json>')");
-  if (!targetArg || !(FUNCTIONS.includes(fn) || SETTINGS_FUNCTIONS.includes(fn) || PANEL_FUNCTIONS.includes(fn) || SCREEN_FUNCTIONS.includes(fn) || SLOT_FUNCTIONS.includes(fn) || STORE_FUNCTIONS.includes(fn) || fn === "sign" || fn === "theme" || Object.values(LIVE).includes(fn))) return fail(USAGE);
+  if (!targetArg || !(FUNCTIONS.includes(fn) || SETTINGS_FUNCTIONS.includes(fn) || PANEL_FUNCTIONS.includes(fn) || SCREEN_FUNCTIONS.includes(fn) || SLOT_FUNCTIONS.includes(fn) || STORE_FUNCTIONS.includes(fn) || fn === HOME_SECTION || fn === "sign" || fn === "theme" || Object.values(LIVE).includes(fn))) return fail(USAGE);
   if (opts.record && opts.replay) return fail("--record and --replay can't be used together");
   const target = resolve(targetArg);
   let stat;
@@ -438,7 +464,7 @@ async function main() {
   if (SLOT_FUNCTIONS.includes(fn) && !(featureApiVersion(manifest) >= contract.playerSlot.apiVersion && manifest.slot)) return fail(`the manifest does not declare "slot" (apiVersion ${contract.playerSlot.apiVersion}, or an "enhancements" block for it, and the "${contract.playerSlot.capability}" capability with its "slot" block): Kino draws nothing for this plugin`);
   if (fn === "categories" && !(manifest.apiVersion >= contract.output.categories.apiVersion && manifest.capabilities.includes("browse"))) return fail("categories needs apiVersion 6 and the browse capability");
   if ((fn === "storeList" || fn === "storeSearch") && manifest.pluginStore?.mode !== "live") return fail(`${fn} is for a live store: declare "pluginStore": { "mode": "live" } in kino-plugin.json`);
-  const capability = Object.values(LIVE).includes(fn) ? "channels" : STORE_FUNCTIONS.includes(fn) ? contract.kinoStore.capability : fn === "sign" ? "resolve" : fn === contract.prepare.export ? contract.prepare.capability : fn === contract.tracking.export ? contract.tracking.capability : fn === contract.kinoQueue.exports.upNext ? contract.kinoQueue.capability : fn === contract.kinoHomeWidget.export ? contract.kinoHomeWidget.capability : fn;
+  const capability = Object.values(LIVE).includes(fn) ? "channels" : STORE_FUNCTIONS.includes(fn) ? contract.kinoStore.capability : fn === "sign" ? "resolve" : fn === contract.prepare.export ? contract.prepare.capability : fn === contract.tracking.export ? contract.tracking.capability : fn === contract.kinoQueue.exports.upNext ? contract.kinoQueue.capability : fn === contract.kinoHomeWidget.export ? contract.kinoHomeWidget.capability : fn === contract.aiProvider.export ? contract.aiProvider.capability : fn === HOME_SECTION ? contract.homeSections.capability : fn === META_MANY ? "meta" : fn;
   // `subtitles` may be exported by any plugin without the capability (Kino asks whoever exports it).
   const anyPlugin = contract.capabilities.anyPluginExports.includes(fn);
   if (fn === "meta" && !manifest.capabilities.includes("meta")) return fail(NO_META_CAPABILITY);
@@ -544,7 +570,7 @@ async function main() {
       // Built before the call: a bad argument is the command's fault (exit 2), not the plugin's.
       let request;
       if (opts.trigger !== null && fn !== "screenEvent") return fail("--trigger only applies to screenEvent");
-      try { request = screenRequest(fn, rest, { ...opts, recommends: manifest.recommends ?? [] }); } catch (e) { return fail(e.message); }
+      try { request = screenRequest(fn, rest, { ...opts, recommends: manifest.recommends ?? [], apiVersion: featureApiVersion(manifest) }); } catch (e) { return fail(e.message); }
       if (fn === "screenEvent" && request.event.name === "protocol") {
         try { request.event.arg = await protocolEventArg(protocol, request.event.arg, opts.cursor ?? null, stderr); } catch (e) { return fail(e.code ? `✗ ${e.code}: ${e.message}` : e.message); }
       }
@@ -569,13 +595,21 @@ async function main() {
         }
         const end = refused ?? simulateStream(spec, process.env.KINO_STREAM_SSE);
         stderr(`· simulated stream: ${JSON.stringify(end)}`);
-        const done = fakeScreenEvent(out.stream.done, { arg: end, value: end, state: request.context.state, route: request.context.route, device: request.context.device, lang: request.context.lang, activeTheme: request.context.activeTheme, installed: request.context.installed, caps: request.context.caps, adultsUnlocked: request.context.adultsUnlocked });
+        const done = fakeScreenEvent(out.stream.done, { arg: end, value: end, state: request.context.state, route: request.context.route, device: request.context.device, size: request.event.size, lang: request.context.lang, activeTheme: request.context.activeTheme, installed: request.context.installed, caps: request.context.caps, adultsUnlocked: request.context.adultsUnlocked });
         const next = await kitScreenCall.run({ press: false, tick: false }, () => callScreen(plugin, "screenEvent", { context: request.context, event: done }));
         saveTape();
         process.stdout.write(`--- ${out.stream.done}\n`);
         return printScreenAnswer("screenEvent", next, request.context, manifest, writeConfig, { name: out.stream.done, trigger: "tap" }) || code;
       }
       return code;
+    }
+    if (fn === HOME_SECTION) {
+      let context;
+      try { context = homeSectionContext(manifest, rest[0], opts); } catch (e) { return fail(e.message); }
+      const answer = await callScreen(plugin, fn, { context }, contract.homeSections.limits.callTimeoutMs, "counts a failure");
+      saveTape();
+      if (opts.raw) { process.stdout.write(JSON.stringify(answer === undefined ? null : answer, null, 2) + "\n"); return 0; }
+      return printHomeSection(answer, context, manifest, plugin);
     }
     if (SLOT_FUNCTIONS.includes(fn)) {
       // Built before the call: a bad argument is the command's fault (exit 2), not the plugin's.
@@ -597,6 +631,9 @@ async function main() {
     const prepareStarted = Date.now();
     const out = await call(plugin, fn, rest, opts);
     saveTape();
+    if (fn === META_MANY && Date.now() - prepareStarted > contract.timeoutsMs[fn]) {
+      stderr(`! ${fn} took ${Date.now() - prepareStarted} ms: past ${contract.timeoutsMs[fn] / 1000} s Kino stops waiting and counts a failure`);
+    }
     if (preparing && Date.now() - prepareStarted > contract.timeoutsMs.prepare) {
       stderr(`! ${fn} took ${Date.now() - prepareStarted} ms: past ${contract.timeoutsMs.prepare / 1000} s Kino stops waiting and discards your sandbox (the answer is ignored anyway)`);
     }
@@ -618,7 +655,7 @@ async function main() {
     }
     let checked;
     try {
-      checked = checkOutput(fn, out, manifest, servers, { liveChannel: fn === "resolve" && opts.live, migrateInput: fn === "migrate" ? JSON.parse(rest[0] || "null") : null, segmentsQuery: fn === "segments" ? segmentsArg(rest) : fn === "lyrics" ? lyricsArg(rest) : null });
+      checked = fn === contract.aiProvider.export ? aiAnswerOf(out, manifest) : checkOutput(fn, out, manifest, servers, { liveChannel: fn === "resolve" && opts.live, migrateInput: fn === "migrate" ? JSON.parse(rest[0] || "null") : null, segmentsQuery: fn === "segments" ? segmentsArg(rest) : fn === "lyrics" ? lyricsArg(rest) : null, titles: fn === META_MANY ? metaManyArg(rest).titles.length : 0 });
     } catch (e) {
       // Refused only by host, and a live channel's ref would pass: say how to check it as one.
       if (fn === "resolve" && !opts.live && manifest.liveStreamHostsAny) {
@@ -646,6 +683,9 @@ async function main() {
       stderr(`the home-screen widget would show "${value.title}" with ${value.items.length} title${value.items.length === 1 ? "" : "s"} (at most ${W.maxItems}); Kino asks every ${W.refreshHours} h, when it opens and on the refresh button, within ${W.timeoutMs / 1000} s, and keeps the last good answer on an error`);
       if (!value.items.length) stderr("no item holds: Kino keeps the last good answer");
     }
+    if (fn === contract.output.trailer.export) stderr(value === null ? "no trailer: Kino asks the next plugin that knows the title, then YouTube" : `the Home's trailer says "Tráiler en ${value.from ?? manifest.name}"`);
+    if (fn === contract.aiProvider.export) stderr(checked.does);
+    if (fn === META_MANY) stderr(metaManyLine(value));
     if (fn === "lyrics") stderr(`Kino shows: ${checked.shown === null ? "nothing (no lyrics Kino can draw for this track)" : checked.shown}`);
     if (fn === "segments") stderr(`Kino's button: ${JSON.stringify(segmentSkip(value))}`);
     adultLines(value).forEach((l) => stderr(l));
@@ -700,10 +740,11 @@ export function copyLines(stream) {
   const name = (c, i) => (c.label || `Option ${i + 1}`);
   const host = (u) => { try { return new URL(u).hostname; } catch { return "?"; } };
   const lines = [`copies (${alts.length + 1}), as the Server menu shows them:`];
-  lines.push(`  1. ${name(stream, 0)} — ${host(stream.url)}`);
+  const where = (c) => (c.source === "plugin" ? "served by your read" : host(c.url));
+  lines.push(`  1. ${name(stream, 0)} — ${where(stream)}`);
   alts.forEach((a, i) => lines.push(a.ref !== undefined
     ? `  ${i + 2}. ${name(a, i + 1)} — se resuelve al elegirla: resolve ${JSON.stringify(a.ref)}`
-    : `  ${i + 2}. ${name(a, i + 1)} — ${host(a.url)}`));
+    : `  ${i + 2}. ${name(a, i + 1)} — ${where(a)}`));
   return lines;
 }
 
@@ -1097,7 +1138,7 @@ function installPluginGoLine(go, event) {
     stderr("· dropped: go.installPlugin: only the person's own tap goes to install a plugin");
     return false;
   }
-  stderr(`· go.installPlugin: Kino opens its install sheet over the screen for ${go.installPlugin.repo} (nothing installs until the person taps Instalar), or, when that plugin is already installed (see installed), opens nothing and shows its toast \"That plugin is already installed\"`);
+  stderr(`· go.installPlugin: Kino opens its install sheet over the screen for ${go.installPlugin.repo} (nothing installs until the person taps Instalar), or, when that plugin is already installed, checks it for an update (Kino 1.1.3+; an older Kino only says it is installed)`);
   return true;
 }
 
@@ -1139,6 +1180,20 @@ export function adultUnlockGoLine(go, event) {
     return false;
   }
   stderr("· go.adultUnlock: Kino shows its own 18+ code prompt (nothing if already unlocked); on the right code `screen` is asked again with adultsUnlocked: true");
+  return true;
+}
+
+/** Additive: what the app does with a `go.updateResolver` in [go]: refused (said, false) without the person's own press. */
+export function updateResolverGoLine(go, event, manifest) {
+  if (!go?.updateResolver) return false;
+  if (event === null || event.name === "open" || event.trigger === "change") {
+    stderr("· dropped: go.updateResolver: only the person's own tap asks for the external app");
+    return false;
+  }
+  const pkg = manifest?.externalResolver?.package;
+  stderr(pkg
+    ? `· go.updateResolver: Kino offers ${pkg} as your manifest declares it (url and sha256), or says it is up to date`
+    : "· go.updateResolver: your manifest declares no externalResolver, so Kino only says there is nothing to install");
   return true;
 }
 
@@ -1301,13 +1356,22 @@ export async function protoCommand(folder, rest, repo = null) {
   }
 }
 
+/** The windows run.mjs's fake context stands for: a phone and a TV. */
+const SAMPLE_SIZES = {
+  phone: { widthClass: "compact", heightClass: "medium", orientation: "portrait", width: 412, height: 915 },
+  tv: { widthClass: "expanded", heightClass: "medium", orientation: "landscape", width: 960, height: 540 },
+};
+
 /**
  * One screen call as the app makes it: `{ context }` for `screen`, `{ context, event }` for `screenEvent`. [opts] carries
  * `--context` (merged over the fake context) and `--state` (merged over its state). [rest] for screenEvent:
- * `<name> [arg] [value json]`. Throws on a bad argument.
+ * `<name> [arg] [value json]`. Throws on a bad argument. From [apiVersion] 44 `size` also says its dp (SAMPLE_SIZES, by device),
+ * `--context`'s `size` merged over it, and goes with screenEvent too.
  */
-export function screenRequest(fn, rest, { context = null, state = null, recommends = [] } = {}) {
+export function screenRequest(fn, rest, { context = null, state = null, recommends = [], apiVersion = 0 } = {}) {
   const ctx = fakeScreenContext(context || {});
+  const measured = apiVersion >= contract.manifest.screen.context.size.dpApiVersion;
+  if (measured) ctx.size = { ...(ctx.device === "tv" ? SAMPLE_SIZES.tv : SAMPLE_SIZES.phone), ...context?.size };
   // Kino 0.9.81: `installed` has one key per entry of the manifest's `recommends` (as written), false until `--context` says
   // otherwise; Kino never adds a key of its own, so a key the manifest does not declare is the command's fault.
   const given = ctx.installed;
@@ -1325,17 +1389,17 @@ export function screenRequest(fn, rest, { context = null, state = null, recommen
   if (value !== undefined) {
     try { parsed = JSON.parse(value); } catch (e) { throw new Error(`the value must be JSON: ${e.message}`); }
   }
-  return { context: ctx, event: fakeScreenEvent(String(name), { arg: arg === undefined || arg === "" ? undefined : String(arg), value: parsed, state: ctx.state, route: ctx.route, device: ctx.device, lang: ctx.lang, activeTheme: ctx.activeTheme, installed: ctx.installed, caps: ctx.caps, adultsUnlocked: ctx.adultsUnlocked }) };
+  return { context: ctx, event: fakeScreenEvent(String(name), { arg: arg === undefined || arg === "" ? undefined : String(arg), value: parsed, state: ctx.state, route: ctx.route, device: ctx.device, size: measured ? ctx.size : undefined, lang: ctx.lang, activeTheme: ctx.activeTheme, installed: ctx.installed, caps: ctx.caps, adultsUnlocked: ctx.adultsUnlocked }) };
 }
 
-/** The plugin's export called with the app's arguments: `screen(context)` or `screenEvent(event)`, within the app's 20 s. */
-export async function callScreen(plugin, fn, { context, event }, timeoutMs = SCREEN_LIMITS.callTimeoutMs) {
+/** The plugin's export called with the app's arguments: `screen(context)`, `homeSection(context)` or `screenEvent(event)`, within the app's time; [then]: what Kino does past it. */
+export async function callScreen(plugin, fn, { context, event }, timeoutMs = SCREEN_LIMITS.callTimeoutMs, then = "shows the screen's error state") {
   let timer;
   const late = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${fn} did not answer within ${timeoutMs / 1000} s: Kino stops waiting and shows the screen's error state`)), timeoutMs);
+    timer = setTimeout(() => reject(new Error(`${fn} did not answer within ${timeoutMs / 1000} s: Kino stops waiting and ${then}`)), timeoutMs);
   });
   try {
-    return await Promise.race([Promise.resolve().then(() => (fn === "screen" ? plugin.screen(context) : plugin.screenEvent(event))), late]);
+    return await Promise.race([Promise.resolve().then(() => plugin[fn](fn === "screenEvent" ? event : context)), late]);
   } finally {
     clearTimeout(timer);
   }
@@ -1370,7 +1434,7 @@ export function simulateStream(stream, sse) {
 function printScreenAnswer(fn, answer, context, manifest, writeConfig = () => {}, event = null, out = {}) {
   const lang = langOf(context);
   // As the app: a series title is kept only from a plugin that declares episodes; binds and config meet its settings.
-  const opts = { allowSeries: (manifest?.capabilities ?? []).includes("episodes"), settings: manifest?.settings ?? [], apiVersion: manifest ? featureApiVersion(manifest) : undefined, imageRefs: manifest ? allowsImageRefs(manifest) : false };
+  const opts = { allowSeries: (manifest?.capabilities ?? []).includes("episodes"), settings: manifest?.settings ?? [], apiVersion: manifest ? featureApiVersion(manifest) : undefined, imageRefs: manifest ? allowsImageRefs(manifest) : false, fonts: (manifest?.screen?.fonts ?? []).map((f) => f.id) };
   if (fn === "screen") {
     const checked = checkScreenTree(answer, lang, undefined, opts);
     checked.dropped.forEach((d) => stderr(`· dropped: ${d}`));
@@ -1381,6 +1445,9 @@ function printScreenAnswer(fn, answer, context, manifest, writeConfig = () => {}
     // The root's lifecycle: the events Kino would send as the screen lives (and nothing at all when it declares none).
     if (checked.lifecycle) {
       stderr(`· lifecycle: ${Object.entries(checked.lifecycle).filter(([, v]) => v).map(([k, v]) => `${k} "${v}"`).join(", ")}` + ((context?.caps ?? []).includes("lifecycle") ? "" : '; this context\'s caps has no "lifecycle": an older Kino sends none (try --context \'{"caps":["lifecycle"]}\')'));
+    }
+    if (opts.apiVersion >= contract.manifest.screen.drawing.apiVersion && !(context?.caps ?? []).length) {
+      stderr('· this context\'s caps has no "drawing" and "fonts": an older Kino draws neither (try --context \'{"caps":["drawing","fonts"]}\')');
     }
     process.stdout.write(JSON.stringify(printScreenTree(checked.tree), null, 2) + "\n");
     return 0;
@@ -1397,6 +1464,7 @@ function printScreenAnswer(fn, answer, context, manifest, writeConfig = () => {}
   if (checked.answer.go?.applyImageTheme && !applyImageThemeGoLine(checked.answer.go, event)) delete checked.answer.go;
   if (checked.answer.go?.addShortcut && !addShortcutGoLine(checked.answer.go, event)) delete checked.answer.go;
   if (checked.answer.go?.adultUnlock && !adultUnlockGoLine(checked.answer.go, event)) delete checked.answer.go;
+  if (checked.answer.go?.updateResolver && !updateResolverGoLine(checked.answer.go, event, manifest)) delete checked.answer.go;
   // As the app (Task 8m, 8s): a change's go.titleByIds or go.url is dropped; only the person's own tap opens one.
   const go = checked.answer.go;
   if (event && event.trigger === "change" && go && (go.titleByIds || go.url)) {
@@ -1449,6 +1517,36 @@ function printScreenAnswer(fn, answer, context, manifest, writeConfig = () => {}
   const { ui, ...rest } = checked.answer;
   process.stdout.write(JSON.stringify(printScreenTree(ui.length > 0 ? checked.answer : rest), null, 2) + "\n");
   if (answerFields(checked.answer).length === 0) stderr("· an empty answer: Kino does nothing");
+  return 0;
+}
+
+/**
+ * Prints what the app keeps of a `homeSection` [answer] for [context]: `· dropped: <reason>`, how long it is good and how tall it
+ * is about on stderr, `{ ttlMinutes, root }` on stdout; the exit code.
+ */
+function printHomeSection(answer, context, manifest, plugin) {
+  const H = contract.homeSections, L = H.limits;
+  const { cover } = manifest.homeSections.find((s) => s.id === context.id);
+  const checked = checkHomeSection(answer, context.lang, { allowSeries: manifest.capabilities.includes("episodes"), imageRefs: allowsImageRefs(manifest) });
+  checked.dropped.forEach((d) => stderr(`· dropped: ${d}`));
+  const instead = cover ? "Kino's own cover is there" : "the section is not there";
+  if (!checked.section) {
+    if (checked.dropped.length) {
+      stderr(`✗ the whole ${cover ? "cover" : "section"} is invalid: ${instead}, and after ${L.failuresToRest} failures in a row Kino leaves it alone for ${L.restMs / 3600000} h`);
+      return 1;
+    }
+    stderr(`· null: nothing in "${context.tab}" today, ${instead}`);
+    process.stdout.write("null\n");
+    return 0;
+  }
+  const { root, ttlMinutes } = checked.section;
+  const events = eventNames(root);
+  if (events.length && typeof plugin[H.exports.event] !== "function") stderr(`! the tree sends ${events.map((e) => `"${e}"`).join(", ")} and ${manifest.entry} does not export ${H.exports.event}(): nothing happens`);
+  for (const what of unheard(root)) stderr(`! ${what} does nothing in a Home section${what.startsWith("go.") ? ": it is kept for a press on your own screen" : ""}`);
+  stderr(`· good for ${ttlMinutes} min: Kino asks again after that, when the person is near it`);
+  const tall = approxHeight(root), limit = cover ? L.coverMaxHeightDp : L.maxHeightDp;
+  stderr(`${tall > limit ? "!" : "·"} about ${tall} dp tall on a phone ${PHONE_WIDTH} dp wide: Kino cuts a ${cover ? "cover" : "section"} at ${limit} dp${tall > limit ? ", with a way to your own screen for the rest" : ""}`);
+  process.stdout.write(JSON.stringify({ ttlMinutes, root: printScreenTree(root) }, null, 2) + "\n");
   return 0;
 }
 
@@ -1516,6 +1614,35 @@ export function metaArg(rest, env = process.env) {
 }
 
 /**
+ * `metaMany()`'s argument as the app's TitleMetaQuery.many builds it: `{ titles: [{ type, ids: { imdb?, tmdb? } }], lang? }`. [rest]: each `tt…` or
+ * `tmdb:N` is a title, a film unless `series` comes after it, and `lang=xx` the language (default KINO_LANG, else "es"); or the whole object as JSON.
+ */
+export function metaManyArg(rest, env = process.env) {
+  const { maxTitles, ids } = contract.output.meta.many;
+  const words = rest.map((x) => String(x).trim()).filter(Boolean);
+  let query;
+  if (words.length && words[0].startsWith("{")) query = JSON.parse(words[0]);
+  else {
+    const titles = [];
+    let lang = String(env.KINO_LANG || "es").trim();
+    for (const w of words) {
+      if (w.startsWith("lang=")) lang = w.slice(5);
+      else if ((w === "movie" || w === "series") && titles.length) titles[titles.length - 1].type = w;
+      else titles.push({ type: "movie", ids: metaArg([w]).ids });
+    }
+    query = { titles, ...(lang ? { lang } : {}) };
+  }
+  const known = (t) => t && ["movie", "series"].includes(t.type) && t.ids && Object.keys(t.ids).length > 0 && Object.keys(t.ids).every((k) => ids.includes(k));
+  if (!Array.isArray(query.titles) || !query.titles.length || query.titles.length > maxTitles || !query.titles.every(known)) {
+    throw new Error(`${META_MANY} is asked about 1 to ${maxTitles} titles, each with its type and ids.${ids.join(" or ids.")}: pass tt… or tmdb:N, movie|series after each one, or the whole query as JSON`);
+  }
+  return query;
+}
+
+/** What Kino keeps of a checked `metaMany` answer, in one line. */
+export const metaManyLine = (kept) => `${META_MANY}: Kino keeps ${kept.filter(Boolean).length} of ${kept.length} title${kept.length === 1 ? "" : "s"} (null: not one the plugin knows), and shows them from the next time the Home opens`;
+
+/**
  * The query Kino builds for a title a source listed (TitleInfoViewModel.complement), from a checked item: its type, and
  * the `ids.imdb` / `ids.tmdb` it carries (a Kino plugin's title has no source id). Null for a live channel (no info
  * page) or a title with neither id (Kino asks nobody then).
@@ -1564,13 +1691,13 @@ const runtimeText = (minutes) => { const h = Math.floor(minutes / 60), m = minut
 const plain = (t) => t.replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").replace(/&quot;/g, "\"").replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
 
 /**
- * How the info page would use a kept meta answer [meta] for a title of [query]'s type: each line what Kino shows when
- * TMDB and AniList left that part blank (fillBlanks), in the page's own words where it has them.
+ * How the info page would use a kept meta answer [meta] for a title of [query]'s type: each line what Kino shows when the title's own
+ * plugin left that part blank (composeTitleInfo), in the page's own words where it has them.
  */
 export function metaPageLines(meta, query) {
   const m = contract.output.meta;
   const series = query && query.type === "series";
-  const out = ["How the info page would use it (only where TMDB and AniList left the part blank; their values always win):"];
+  const out = ["How the info page would use it (where the title's own plugin left the part blank; before what TMDB and AniList say):"];
   out.push(meta.logo ? `  top: the logo ${meta.logo} instead of the title's name (the name stays for TalkBack and comes back if the image fails)` : "  top: the title's name (no logo)");
   const hero = meta.backdrop || meta.poster;
   out.push(hero ? `  background: ${hero}${meta.backdrop ? "" : " (the poster: no usable backdrop)"}` : "  background: nothing from meta");
@@ -1580,7 +1707,7 @@ export function metaPageLines(meta, query) {
     meta.year || null,
     !series && meta.runtimeMinutes ? runtimeText(meta.runtimeMinutes) : null,
   ].filter(Boolean);
-  if (line.length) out.push(`  info line: ★ <the page's score>  ·  ${line.join("  ·  ")}${meta.ratings.some((r) => r.source === "tmdb") ? `  (the ${m.ratingLabels.tmdb} rating is left out when the page already has a score)` : ""}`);
+  if (line.length) out.push(`  info line: ★ <the page's score>  ·  ${line.join("  ·  ")}${meta.ratings.some((r) => r.source === "tmdb") ? `  (the ${m.ratingLabels.tmdb} rating is left out when the page already has a score)` : ""}${meta.ratings.some((r) => r.source === "imdb") ? `  (the ${m.ratingLabels.imdb} rating is the ★ when the title's own plugin has no score)` : ""}`);
   if (series && meta.runtimeMinutes) out.push(`  runtime: not shown (${meta.runtimeMinutes} min is per episode on a series)`);
   if (meta.overview) { const p = plain(meta.overview); out.push(`  synopsis: ${p.length > 160 ? `${p.slice(0, 159)}…` : p}`); }
   if (meta.genres.length) out.push(`  genres: ${meta.genres.join(", ")}`);
@@ -1594,7 +1721,7 @@ export function metaPageLines(meta, query) {
       : `  episodes: ${meta.episodes.length}, ignored for a movie`);
   }
   if (meta.title) out.push(`  title: "${meta.title}" is not shown (the page keeps the source's title)`);
-  out.push(`Kino asks this plugin only about titles another source listed (never its own), with every other meta plugin at once: the first answer in install order wins, within ${contract.timeoutsMs.meta / 1000} s, remembered ${m.cacheTtlMs / 60000} minutes (${m.maxCachedTitles} titles)`);
+  out.push(`Kino asks this plugin only about titles another source listed (never its own), with every other meta plugin at once: each field is told by the first of them that says it, the last installed first, within ${contract.timeoutsMs.meta / 1000} s, remembered ${m.cacheTtlMs / 60000} minutes (${m.maxCachedTitles} titles)`);
   return out;
 }
 
@@ -1793,6 +1920,17 @@ async function bytesCommand(fn, targetArg, rest, opts) {
   }
 }
 
+/** `aiAnswer`'s argument: [rest] is a prompt, or a JSON object whose fields replace a live ask of Kino's own. */
+function aiAnswerArg(rest) {
+  const given = rest[0] ?? "";
+  const L = contract.aiProvider.limits;
+  return {
+    messages: [{ role: "user", content: given }], json: false, live: true, from: "kino",
+    maxChars: L.maxTextChars, timeoutMs: L.callTimeoutMs, tried: [],
+    ...(given.startsWith("{") ? { messages: [], ...JSON.parse(given) } : {}),
+  };
+}
+
 export async function call(plugin, fn, rest, opts = {}) {
   const arg = rest[0] === undefined ? "" : rest[0];
   if (fn === "sign") return plugin.sign(JSON.parse(arg));
@@ -1812,7 +1950,11 @@ export async function call(plugin, fn, rest, opts = {}) {
   if (fn === contract.kinoQueue.exports.upNext) return plugin[fn](upNextArg(rest));
   // apiVersion 35's homeWidget: Kino calls widget() with no argument, in the background.
   if (fn === contract.kinoHomeWidget.export) return plugin[fn]();
+  // apiVersion 40's trailer: the ref of a title of its own, or { type, ids } about another plugin's.
+  if (fn === contract.output.trailer.export) return plugin[fn](arg.startsWith("{") ? JSON.parse(arg) : arg);
+  if (fn === contract.aiProvider.export) return plugin[fn](aiAnswerArg(rest));
   if (fn === "meta") return callMeta(plugin, metaArg(rest));
+  if (fn === META_MANY) return plugin[fn](metaManyArg(rest));
   // apiVersion 15's pluginStore: the arguments the app's store sync and live calls send.
   if (fn === "storeSync") return plugin.storeSync({ reason: "reload", ...(opts.since !== undefined ? { since: opts.since } : {}), ...(opts.state ? { state: opts.state } : {}) });
   if (fn === "storeList") {
