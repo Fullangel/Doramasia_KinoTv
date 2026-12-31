@@ -1,0 +1,177 @@
+// Pruebas de plugin.js sin red: el sitio, sus servidores y Kino se simulan.
+//   node --test test/plugin.test.mjs
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+// Cada carga es un motor nuevo de Kino: la memoria del plugin empieza vacia y solo queda el almacen.
+const SOURCE = readFileSync(new URL("../plugin.js", import.meta.url), "utf8");
+let loads = 0;
+const load = () => import("data:text/javascript;charset=utf-8," + encodeURIComponent(
+  `${SOURCE}\nexport { decodeVideoLink, unpack, matchHistory };\n// ${loads++}`));
+
+const MINUTE = 60 * 1000;
+const kinoError = (code, message, extra) => Object.assign(new Error(message), { code, ...extra });
+
+// `site` y `api` responden { status, body } o lanzan; sin ellos, ese servidor esta caido.
+function fakeKino({ site, api, storage = new Map(), other } = {}) {
+  const requests = [];
+  globalThis.kino = {
+    log() {},
+    error: kinoError,
+    storage: { get: (k) => storage.get(k) ?? null, set: (k, v) => void storage.set(k, v) },
+    async fetch(url, init = {}) {
+      requests.push({ url, timeoutMs: init.timeoutMs });
+      const answer = url === "https://doramasia.com" ? site : url.startsWith("https://user-api.") ? api : other;
+      if (!answer) throw kinoError("network", "caido");
+      const { status = 200, body } = await answer(url, init);
+      return { ok: status < 400, status, text: async () => body };
+    },
+    browser: { capture: async () => { throw kinoError("browser_unavailable", "sin navegador"); } },
+  };
+  return { requests, storage };
+}
+
+const dorama = (slug, more) => ({ __typename: "Dorama", slug, name: slug, name_es: "Serie " + slug, poster_path: "/p.jpg", backdrop_path: "/b.jpg", number_of_episodes_online: 3, ...more });
+const movie = (slug) => ({ __typename: "Movie", slug, name: slug, name_es: "Película " + slug, poster_path: "/p.jpg" });
+
+function sitePage(data) {
+  const flight = Object.entries(data).map(([key, list]) => `"${key}":${JSON.stringify(list)}`).join(",");
+  return `<script>self.__next_f.push(${JSON.stringify([1, flight])})</script>`;
+}
+const goodSite = async () => ({ body: sitePage({ initialDoramas: [dorama("uno"), dorama("dos")], list: [dorama("uno")], initialUpcoming: [movie("futura")] }) });
+const brokenSite = async () => ({ status: 503, body: "" });
+const goodApi = async (url, { body }) => {
+  const { query } = JSON.parse(body);
+  const items = [query.includes("paginationMovie") ? movie("peli") : dorama("lista")];
+  return { body: JSON.stringify({ data: { list: { pageInfo: { hasNextPage: false }, items } } }) };
+};
+
+const ids = (rows) => rows.map((row) => row.id);
+function age(storage, ms) {
+  const kept = JSON.parse(storage.get("portada"));
+  storage.set("portada", JSON.stringify({ ...kept, at: kept.at - ms }));
+}
+
+test("la portada del sitio se guarda y se reutiliza mientras es reciente", async () => {
+  const { storage, requests } = fakeKino({ site: goodSite, api: goodApi });
+  const rows = await (await load()).home();
+  assert.deepEqual(ids(rows), ["doramas", "peliculas"]);
+  const before = requests.length;
+  assert.deepEqual(JSON.stringify(await (await load()).home()), JSON.stringify(rows));
+  assert.equal(requests.length, before);
+  age(storage, 11 * MINUTE);
+  await (await load()).home();
+  assert.ok(requests.length > before);
+});
+
+test("con el sitio caido se muestra la ultima portada buena", async () => {
+  const { storage } = fakeKino({ site: goodSite, api: goodApi });
+  const rows = await (await load()).home();
+  age(storage, 24 * 60 * MINUTE);
+  for (const site of [undefined, brokenSite, async () => ({ body: "<h1>Mantenimiento</h1>" })]) {
+    const saved = storage.get("portada");
+    fakeKino({ site, api: goodApi, storage });
+    assert.equal(JSON.stringify(await (await load()).home()), JSON.stringify(rows));
+    assert.equal(storage.get("portada"), saved);
+  }
+});
+
+test("si solo fallan las peliculas se conservan las guardadas", async () => {
+  const { storage } = fakeKino({ site: goodSite, api: goodApi });
+  await (await load()).home();
+  age(storage, 11 * MINUTE);
+  fakeKino({ site: goodSite, storage });
+  assert.deepEqual(ids(await (await load()).home()), ["doramas", "peliculas"]);
+});
+
+test("sin copia guardada la portada se arma con las listas", async () => {
+  const { storage } = fakeKino({ site: brokenSite, api: goodApi });
+  const plugin = await load();
+  assert.deepEqual(ids(await plugin.home()), ["doramas", "emision", "peliculas", "variedades"]);
+  assert.equal(storage.has("portada"), false);
+  assert.equal((await plugin.section({ tab: "inicio" })).rows[0].id, "destacados");
+});
+
+test("sin sitio, listas ni copia sale el motivo de la caida", async () => {
+  fakeKino({ site: brokenSite });
+  await assert.rejects((await load()).home(), (e) => e.code === "unavailable" && /fuera de servicio/.test(e.userMessage));
+});
+
+test("la pantalla de TV tambien abre con la portada guardada", async () => {
+  const { storage } = fakeKino({ site: goodSite, api: goodApi });
+  await (await load()).home();
+  age(storage, 24 * 60 * MINUTE);
+  fakeKino({ storage });
+  const plugin = await load();
+  const device = { device: "tv", caps: ["immersive", "focusDetails"] };
+  const { state } = await plugin.screenEvent({ name: "open", state: {}, ...device });
+  assert.equal(state.failed, null);
+  assert.match(JSON.stringify(await plugin.screen({ state, ...device })), /Serie uno/);
+});
+
+test("una copia ilegible o un almacen lleno no impiden la portada", async () => {
+  fakeKino({ site: goodSite, api: goodApi, storage: new Map([["portada", "{roto"]]) });
+  kino.storage.set = () => { throw kinoError("too_large", "lleno"); };
+  assert.equal((await (await load()).home()).length, 2);
+});
+
+test("las esperas encadenadas caben en los limites de Kino", async () => {
+  // Con todo caido salen todas las peticiones del peor caso: la web y despues las listas.
+  const { requests } = fakeKino();
+  const plugin = await load();
+  await assert.rejects(plugin.home());
+  const waits = (site) => requests.filter((r) => (r.url === "https://doramasia.com") === site).map((r) => r.timeoutMs);
+  assert.equal(waits(false).length, 4);
+  assert.ok(Math.max(...waits(true)) + Math.max(...waits(false)) < 18000);
+  requests.length = 0;
+  await assert.rejects(plugin.search({ q: "love" }));
+  assert.ok(requests[0].timeoutMs < 15000);
+});
+
+const b64url = (value) => Buffer.from(value).toString("base64url");
+const shortLink = (url) => `https://embedshortener.co/e/x.${b64url(JSON.stringify({ link: Buffer.from(url).toString("base64") }))}.y`;
+
+test("decodeVideoLink saca la direccion real del enlace corto", async () => {
+  fakeKino();
+  const { decodeVideoLink } = await load();
+  for (const url of ["https://voe.sx/e/abc", "https://ok.ru/videoembed/1?a=~~~&b=%C3%BF"]) {
+    assert.equal(decodeVideoLink(shortLink(url)), url);
+  }
+});
+
+test("unpack descomprime el script de los servidores", async () => {
+  fakeKino();
+  const { unpack } = await load();
+  const packed = (code, base, words) => `eval(function(p,a,c,k,e,d){return p}('${code}',${base},${words.length},'${words.join("|")}'.split('|')))`;
+  assert.equal(unpack(packed('0:"1://2.3/4.5"', 36, ["file", "https", "cdn", "com", "video", "m3u8"])), 'file:"https://cdn.com/video.m3u8"');
+  // En base 62 las mayusculas siguen a las minusculas: A es 36, y una palabra vacia se queda como esta.
+  const words = Array(63).fill("");
+  words[36] = "treintayseis";
+  words[62] = "sesentaydos";
+  assert.equal(unpack(packed("A 10 b", 62, words)), "treintayseis sesentaydos b");
+  assert.equal(unpack("<html></html>"), "");
+});
+
+test("matchHistory empareja por nombre, tipo y año", async () => {
+  const { storage } = fakeKino();
+  const { matchHistory } = await load();
+  const place = (ref, name, more) => ({ id: ref.replace("/", "~"), resume: { ref, name, at: Date.now(), ...more } });
+  const entry = (title, kind, more) => ({ title, kind, ...more });
+
+  const serie = place("amor-real", "Amor Real");
+  const film = place("peliculas/amor-real", "Amor Real");
+  const seen = [entry("¡Amor real!", "movie"), entry("amor  REAL", "series")];
+  const found = matchHistory([serie, film], seen);
+  assert.equal(found.get(serie.id), seen[1]);
+  assert.equal(found.get(film.id), seen[0]);
+  assert.equal(matchHistory([serie], [entry("Otra", "series")]).size, 0);
+
+  // Con otro nombre, vale si es lo ultimo de ambos lados y coinciden el dia y el capitulo.
+  const day = 24 * 60 * MINUTE;
+  const last = place("nombre-local", "Nombre local", { season: 1, episode: 4 });
+  const other = entry("Kino Name", "series", { season: 1, episode: 4, watchedAtMs: Math.floor(last.resume.at / day) * day });
+  assert.equal(matchHistory([last], [{ ...other, episode: 5 }]).size, 0);
+  assert.equal(matchHistory([last], [other]).get(last.id), other);
+  assert.equal(storage.get("historial:nombre-local"), "Kino Name");
+});

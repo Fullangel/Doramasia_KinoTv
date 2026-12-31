@@ -62,8 +62,8 @@ const guarded = (run) => async (...args) => {
   }
 };
 
-async function getHtml(url) {
-  const r = await kino.fetch(url);
+async function getHtml(url, timeoutMs = 15000) {
+  const r = await kino.fetch(url, { timeoutMs });
   if (!r.ok) throw statusFailure(r.status, "doramasia");
   return r.text();
 }
@@ -109,9 +109,11 @@ const TITLE_FIELDS = "__typename _id slug name name_es poster_path backdrop_path
 const DORAMA_FIELDS = TITLE_FIELDS + " isTVShow first_air_date number_of_episodes number_of_episodes_online seasons { season_number status emision }";
 const MOVIE_FIELDS = TITLE_FIELDS + " release_date commingSoon runtime";
 
-async function api(query, variables) {
+// Kino corta la busqueda a los 15 s y lo demas a los 20: la espera termina antes para poder avisar.
+async function api(query, variables, timeoutMs = 12000) {
   const r = await kino.fetch(API, {
     method: "POST",
+    timeoutMs,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ query, variables }),
   });
@@ -239,7 +241,7 @@ const GENRES = [
 const PAGE_SIZE = 30;
 
 // Refs de lista: "doramas", "peliculas", "variedades", "emision", o con genero: "doramas:romance".
-async function listPage(ref, page = 1) {
+async function listPage(ref, page = 1, timeoutMs) {
   const [section, genre] = ref.split(":");
   const movies = section === "peliculas";
   const filter = { commingSoon: false, ...(genre ? { genreSlugs: [genre] } : {}) };
@@ -248,16 +250,16 @@ async function listPage(ref, page = 1) {
   const { list } = await api(movies
     ? `query($page: Int, $limit: Int, $filter: FilterMoviesInput) { list: paginationMovie(page: $page, limit: $limit, sort: _ID_DESC, filter: $filter) { pageInfo { hasNextPage } items { ${MOVIE_FIELDS} } } }`
     : `query($page: Int, $limit: Int, $filter: FilterDoramasInput) { list: paginationDorama(page: $page, limit: $limit, sort: _ID_DESC, filter: $filter) { pageInfo { hasNextPage } items { ${DORAMA_FIELDS} } } }`,
-  { page, limit: PAGE_SIZE, filter });
+  { page, limit: PAGE_SIZE, filter }, timeoutMs);
   // Una serie anunciada pero sin capitulos no se puede ver todavia.
   const items = uniqueItems(list.items.filter((d) => d.number_of_episodes_online !== 0));
   return { items, more: list.pageInfo.hasNextPage };
 }
 
 // Fila de una lista; una que falla queda vacia y no tumba a las demas.
-async function listRow(ref, title, genre) {
+async function listRow(ref, title, genre, timeoutMs) {
   try {
-    return { id: ref.replace(":", "-"), title, ref, genre, items: (await listPage(ref)).items };
+    return { id: ref.replace(":", "-"), title, ref, genre, items: (await listPage(ref, 1, timeoutMs)).items };
   } catch (e) {
     log("fila", ref, "fallo:", e.code || "", e.message);
     return { id: ref.replace(":", "-"), title, items: [], error: e };
@@ -285,12 +287,59 @@ export const search = guarded(async (query) => {
 });
 
 // ---------- home ----------
-// La portada del sitio: el destacado y sus mismas filas, en su orden.
+// Una pantalla puede necesitar la portada, las listas y las fichas, una tras otra, en sus 20 s.
+const SITE_WAIT = 8000;
+const LISTS_WAIT = 6000;
+const CARDS_WAIT = 5000;
+const PAGE_TTL = 10 * 60 * 1000;
+
+// La ultima portada buena queda guardada: se usa si es reciente o si el sitio no responde.
+const FRONT_KEY = "portada";
+const FRONT_TTL = 7 * 24 * 60 * 60 * 1000;
+function readFront() {
+  try {
+    return JSON.parse(kino.storage.get(FRONT_KEY));
+  } catch { return null; /* copia ilegible: se vuelve a pedir */ }
+}
+function keepFront(page) {
+  try {
+    kino.storage.set(FRONT_KEY, JSON.stringify({ at: Date.now(), page }), { ttlMs: FRONT_TTL });
+  } catch (e) {
+    log("portada sin guardar:", e.code || "", e.message);
+  }
+}
+
 async function frontPage() {
-  const [html, movies] = await Promise.all([
-    getHtml(BASE),
-    listRow("peliculas", "Últimas películas", "peliculas"),
+  const kept = readFront();
+  const age = kept ? Date.now() - kept.at : -1;
+  if (age >= 0 && age < PAGE_TTL) return kept.page;
+  const moviesRow = listRow("peliculas", "Últimas películas", "peliculas", LISTS_WAIT);
+  try {
+    const [html, fresh] = await Promise.all([getHtml(BASE, SITE_WAIT), moviesRow]);
+    const movies = fresh.error ? kept?.page.rows.find((row) => row.id === fresh.id) || fresh : fresh;
+    const page = readSite(html, movies);
+    if (movies.items.length) keepFront(page);
+    return page;
+  } catch (e) {
+    log("portada:", e.code || "", e.message, kept ? "- se usa la guardada" : "- se arma con las listas");
+    return kept ? kept.page : listsPage(await moviesRow, e);
+  }
+}
+
+// La API esta en otro servidor: sin la web y sin copia guardada, sus listas sirven de portada.
+async function listsPage(movies, cause) {
+  const [doramas, airing, shows] = await Promise.all([
+    listRow("doramas", "Últimos doramas", "doramas", LISTS_WAIT),
+    listRow("emision", "Doramas en emisión", "doramas", LISTS_WAIT),
+    listRow("variedades", "Últimos TV Shows", "entretenimiento", LISTS_WAIT),
   ]);
+  const rows = withItems([doramas, airing, movies, shows]);
+  if (!rows.length) throw cause;
+  return { rows, stars: doramas.items.filter((i) => i.backdrop).slice(0, MAX_STARS), soon: [] };
+}
+
+// La portada del sitio: el destacado y sus mismas filas, en su orden.
+function readSite(html, movies) {
   const flight = flightOf(html);
   const [doramas = [], , shows = []] = arraysOf(flight, "initialDoramas");
   const [fresh = [], airing = []] = arraysOf(flight, "initialSeasons");
@@ -316,7 +365,7 @@ async function frontPage() {
     };
   };
 
-  const rows = filledRows([
+  const rows = withItems([
     { id: "episodios", title: "Últimos episodios", genre: "doramas", items: uniqueItems(arraysOf(flight, "initialEpisodes")[0], episodeItem) },
     { id: "doramas", title: "Últimos doramas", ref: "doramas", genre: "doramas", items: latest },
     { id: "emision", title: "Doramas en emisión", ref: "emision", genre: "doramas", items: uniqueItems(airing, seasonItem) },
@@ -325,8 +374,12 @@ async function frontPage() {
     { id: "tendencias-peliculas", title: "Películas en tendencia", genre: "peliculas", items: uniqueItems(trendingMovies) },
     { id: "variedades", title: "Últimos TV Shows", ref: "variedades", genre: "entretenimiento", items: uniqueItems(shows) },
     { id: "temporadas", title: "Nuevas temporadas", genre: "doramas", items: uniqueItems(fresh, seasonItem) },
-  ], "portada");
-  return { rows, featured, upcoming };
+  ]);
+  // Una pagina de mantenimiento responde bien, pero no trae ninguna fila.
+  if (!rows.some((row) => row !== movies)) throw failure("unreadable", "la portada llego sin filas");
+  // En "Próximos estrenos" hay peliculas y temporadas mezcladas.
+  const soon = uniqueItems(upcoming, (d) => (d.__typename === "Season" ? seasonItem(d) : itemOf(d)));
+  return { rows, stars: uniqueItems(featured), soon };
 }
 
 export const home = guarded(async () => {
@@ -349,10 +402,8 @@ function heroOf(item) {
 // Destacados y filas de una pestaña: los usan la seccion y la pantalla propia.
 async function tabPage(tab) {
   if (tab === "inicio") {
-    const { rows, featured, upcoming } = await frontPage();
-    // En "Próximos estrenos" hay peliculas y temporadas mezcladas.
-    const soon = uniqueItems(upcoming, (d) => (d.__typename === "Season" ? seasonItem(d) : itemOf(d)));
-    return { stars: uniqueItems(featured), rows: withItems([...rows, { id: "proximos", title: "Próximos estrenos", items: soon }]) };
+    const { rows, stars, soon } = await frontPage();
+    return { stars, rows: withItems([...rows, { id: "proximos", title: "Próximos estrenos", items: soon }]) };
   }
   const kind = { doramas: "doramas", peliculas: "peliculas", variedades: "entretenimiento" }[tab];
   const rows = filledRows(await Promise.all([
@@ -374,7 +425,6 @@ export const section = guarded(async ({ tab }) => {
 
 // ---------- pantalla propia ----------
 // La misma portada dibujada por el plugin: es la unica forma de tener el logo en la barra.
-const PAGE_TTL = 10 * 60 * 1000;
 const MAX_STARS = 6;
 // Las filas no caben en el estado de la pantalla (64 KB): se guardan aqui y el estado solo dice cual ver.
 const pages = new Map();
@@ -514,7 +564,7 @@ async function lookUp(refs) {
       const found = await api("query {" + group.map((ref, i) => {
         const [query, fields] = ref.startsWith("peliculas/") ? ["detailMovie", MOVIE_FIELDS] : ["detailDorama", DORAMA_FIELDS];
         return ` t${i}: ${query}(filter: { slug: ${JSON.stringify(ref.slice(ref.indexOf("/") + 1))} }) { ${fields} }`;
-      }).join("") + " }");
+      }).join("") + " }", undefined, CARDS_WAIT);
       group.forEach((ref, i) => looked.set(ref, found["t" + i] ? itemOf(found["t" + i]) : null));
     } catch (e) {
       log("fichas:", e.code || "", e.message);

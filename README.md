@@ -21,7 +21,7 @@
 - **Seguir viendo, Top 10** y tarjetas con los datos de cada título, en el celular y en la TV.
 - **Próximos estrenos** marcados en su tarjeta, con un aviso que explica que aún no se pueden ver.
 - **En la TV**, el fondo, el título y la sinopsis cambian con la tarjeta seleccionada.
-- **Filas en el Inicio de Kino** con los últimos episodios y estrenos.
+- **Filas en el Inicio de Kino** con los últimos episodios y estrenos. Si doramasia.com no responde, se muestra la última portada guardada.
 - **Buscador** de series y películas.
 - **Categorías** por género y títulos en emisión.
 - **Fichas completas:** sinopsis, géneros, temporadas y capítulos disponibles.
@@ -62,6 +62,8 @@ El plugin es un solo archivo, sin dependencias ni compilación. El repositorio i
 
 ```sh
 node sdk/validate.mjs .                          # revisa el manifiesto y el código
+node --test test/plugin.test.mjs                 # pruebas del plugin, sin red
+node scripts/revisar.mjs                         # comprueba el plugin contra el sitio real
 node sdk/run.mjs . home                          # filas del Inicio
 node sdk/run.mjs . search "love"                 # búsqueda
 node sdk/run.mjs . episodes liao-zhai            # capítulos de una serie
@@ -74,8 +76,9 @@ La reproducción (`resolve`) usa el navegador oculto de Kino, así que solo se p
 | --- | --- |
 | `kino-plugin.json` | Manifiesto: versión, permisos y servidores |
 | `plugin.js` | Código del plugin |
+| `test/`, `scripts/` | Pruebas del plugin y revisión diaria |
 | `icon.png`, `menu-icon.png` | Iconos de la tienda y del menú |
-| `sdk/`, `examples/`, `fixtures/`, `contract.json`, `kino.d.ts` | SDK de Kino, de [kinotvapp](https://github.com/kinotvapp/kino-plugins) |
+| `sdk/`, `examples/`, `fixtures/`, `contract.json`, `kino.d.ts` | SDK de Kino, de [kinotvapp](https://github.com/kinotvapp/kino-plugin-sdk) |
 
 Para publicar un cambio hay que subir `version` en `kino-plugin.json`; sin eso, Kino no lo ofrece como actualización. La referencia completa está en la [documentación de plugins de Kino](https://kinotvapp.github.io/kino-plugins/).
 
