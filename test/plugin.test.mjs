@@ -681,6 +681,7 @@ test("un genero rapido se aplica, otro lo sustituye y el mismo lo quita", async 
     const tree = await app.draw();
     assert.equal(byKey(tree, "genero-romance").background, "primary");
     assert.ok(textsOf(tree).includes("3 películas"));
+    assert.equal(textsOf(tree).filter((text) => text === "Romance").length, device === TV ? 1 : 2);
     assert.equal(tree.onBack, "atras");
     await app.press("genero", "comedia");
     assert.deepEqual(app.state.filter.picks, [["g", "comedia"]]);

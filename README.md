@@ -19,7 +19,7 @@
 
 - **Portada propia** con destacados y pestañas de Inicio, Doramas, Películas, Variedades y Calendario.
 - **Calendario semanal** de las series en emisión: qué toca hoy y los seis días siguientes, lo que sale a diario y lo que no tiene día fijo. No muestra las que ya están completas o en pausa. Es la previsión de Doramasia: un capítulo puede tardar en subirse.
-- **Seguir viendo, Top 10** y tarjetas con los datos de cada título, en el celular y en la TV.
+- **Seguir viendo, Top 10** en el Inicio y en cada sección, y tarjetas con los datos de cada título, en el celular y en la TV.
 - **Próximos estrenos** marcados en su tarjeta, con un aviso que explica que aún no se pueden ver.
 - **En la TV**, el fondo, el título y la sinopsis cambian con la tarjeta seleccionada.
 - **Filas en el Inicio de Kino** con los últimos episodios y estrenos. Si doramasia.com no responde, se muestra la última portada guardada.
@@ -29,6 +29,7 @@
 - **Aviso del día**: una vez al día, la campanita dice qué series tuyas tienen capítulo previsto. Al tocarlo se abre el calendario. Las que salen a diario no avisan. Se apaga en los ajustes del plugin.
 - **Descargas** en el celular, para ver sin conexión los videos cuyo servidor lo permita.
 - **Buscador** de series y películas.
+- **Filtros** en Doramas, Películas y Variedades: todos los géneros, país y año, combinables, con la cantidad de títulos y cuatro formas de ordenar.
 - **Categorías** por género, para doramas y películas, y títulos en emisión.
 - **Fichas completas:** sinopsis, géneros, temporadas y capítulos disponibles. Kino añade la nota, el reparto, la dirección y la clasificación por edad cuando TMDB las tiene.
 - **Títulos +18 ocultos** hasta que se desbloquea el código +18 de Kino (**Ajustes > Control parental**).

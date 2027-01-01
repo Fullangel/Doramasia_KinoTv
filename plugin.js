@@ -1028,7 +1028,7 @@ function filterBar(tab, filter, { tv, lead }) {
 const sortChip = (filter, tv, more) => chip("orden", SORTS.find(([id]) => id === filter.sort)[1], { ui: [{ open: "ordenar" }] }, { tv, end: "expand_more", ...more });
 // Anclado al boton, en la TV ocupa todo el ancho y no recibe el foco.
 const sortMenu = (filter, tv) => ({
-  type: "popup", kind: "menu", key: "ordenar", title: "Ordenar por", ...(tv ? {} : { anchor: "orden" }),
+  type: "popup", kind: "menu", key: "ordenar", ...(tv ? { title: "Ordenar por" } : { anchor: "orden" }),
   items: SORTS.map(([id, label]) => ({ label, ...(id === filter.sort ? { icon: "check" } : {}), onTap: "orden", arg: id })),
 });
 
@@ -1062,7 +1062,7 @@ function panelParts(tab, filter, state, { tv, unlocked, result }) {
   return {
     hint: empty ? set.none : `Con varios géneros, verás ${set.which}.`,
     tiles: { type: "GridView", key: "panel-generos", columns: tv ? 4 : 2, gap: 8, children: set.main.map((slug, i) => genreTile(tab, slug, filter, { tv, unlocked, first: !i })) },
-    rest: { type: "GridView", key: "panel-mas", columns: tv ? 6 : 3, gap: 8, children: set.rest.map((slug) => option("g", slug, genreName(slug), { fill: true })) },
+    rest: { type: "GridView", key: "panel-mas", columns: tv ? 6 : 2, gap: 8, children: set.rest.map((slug) => option("g", slug, genreName(slug), { fill: true })) },
     countries: set.countries.map(([id, label]) => option("c", id, label, tv ? { flex: 1, padding: 0 } : { width: 96 })),
     decades: decades.map(([label], i) => ({
       type: "Column", key: "decada-" + i, padding: { start: 8, end: 8, top: 4, bottom: 4 }, onTap: { event: "decada", arg: String(i) }, borderRadius: "small",
@@ -1099,7 +1099,7 @@ function phonePanel(tab, filter, p) {
             inset({ type: "Text", text: p.hint, style: "caption" }),
             inset(p.tiles),
             inset(panelHeading("País")), sideScroll("panel-paises", p.countries, 16),
-            inset({ type: "Row", gap: 4, crossAxisAlignment: "center", children: [{ ...panelHeading("Año"), flex: 1 }, ...p.decades] }),
+            inset(panelHeading("Año")), sideScroll("panel-decadas", p.decades, 8),
             sideScroll("panel-anios", p.years, 16),
             inset(panelHeading("Más géneros")), inset(p.rest),
           ],
@@ -1183,8 +1183,9 @@ async function filterView(tab, filter, state, { tv, unlocked }) {
       ],
     });
   } else {
+    // En el celular el genero activo puede quedar fuera de la vista en la franja.
     const count = { type: "Text", text: howMany(tab, total), style: tv ? "label" : "h5", bold: true };
-    nodes.push(tv ? { ...count, margin: { start: side } } : { type: "Row", crossAxisAlignment: "center", padding: { start: side, end: side }, children: [{ ...count, flex: 1 }, sortChip(filter, false)] });
+    nodes.push(tv ? { ...count, margin: { start: side } } : { type: "Row", crossAxisAlignment: "center", padding: { start: side, end: side }, children: [{ type: "Column", flex: 1, gap: 0, children: [count, ...(onlyGenre(filter) ? [{ type: "Text", text: pickName(filter.picks[0]), style: "caption" }] : [])] }, sortChip(filter, false)] });
     const grid = cardGrid(tab, { id: "resultado", items: list }, { tv, lines: 2 });
     // Al cerrar el panel el foco se queda sin sitio: va al primer resultado.
     if (tv && list.length) grid.children.at(-1).children[0].autofocus = true;

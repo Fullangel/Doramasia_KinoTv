@@ -40,7 +40,7 @@ Común: siete días desde hoy, con una marca en los que tienen algo que se sigue
 
 **Panel:** ocho géneros con imagen y cantidad; el resto, más discretos; país; año por década; «Limpiar» y «Ver N películas». Si nada coincide, el botón ofrece quitar lo último elegido.
 
-- Celular: `BottomSheet`. Cerrarlo por cualquier vía conserva lo elegido.
+- Celular: pantalla completa con «Ver N películas» fijo abajo. Se descartó la hoja (`BottomSheet`) al programarlo: la de Kino no admite un botón fijo. Cerrarlo por cualquier vía conserva lo elegido.
 - TV: pantalla completa dibujada como estado, no como `BottomSheet`, que allí es un cajón lateral. «Atrás» (`onBack` del `Scaffold`) la cierra y conserva lo elegido. «Ver N películas» va arriba a la derecha y «Limpiar» abajo, para no pulsarlo por error.
 
 **Resultado:** cantidad, menú de orden (Más populares, Mejor valoradas, Recién agregadas, De la A a la Z) y tarjetas 16:9, dos columnas en el celular y cuatro en la TV. En la TV la cabecera se compacta y caben dos filas completas. «Atrás» quita los filtros antes de salir.
