@@ -1,6 +1,6 @@
 # Calendario y filtros: diseño
 
-Versión: 1.8.0 (sin publicar). Estado: pendiente de aprobación.
+Versión: 1.8.0 (sin publicar). Estado: aprobado el 2027-01-01.
 
 ## Para qué
 
