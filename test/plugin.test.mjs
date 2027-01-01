@@ -645,10 +645,21 @@ function fakeCatalog({ total = 3, adults = 0, down, storage } = {}) {
   const api = async (url, { body }) => {
     const { query, variables } = JSON.parse(body);
     if (/ n0: /.test(query)) return { body: JSON.stringify({ data: Object.fromEntries([...query.matchAll(/ ([na]\d+): /g)].map(([, key]) => [key, { count: key[0] === "n" ? 50 : 8 }])) }) };
+    const allOf = (movies) => Array.from({ length: catalog.total }, (_, i) => ({ ...(movies ? movie : dorama)("t" + i), overview: "Sinopsis", labels: i >= catalog.total - catalog.adults ? [{ slug: "18" }] : null }));
+    // Las filas de una pestaña llegan juntas: l0, l1...
+    const rows = [...query.matchAll(/ (l(\d+)): (\w+)\(page: 1, limit: (\d+), sort: (\w+)/g)];
+    if (rows.length) {
+      catalog.trips = (catalog.trips || 0) + 1;
+      if (catalog.broken) return { status: 503, body: "" };
+      return { body: JSON.stringify({ data: Object.fromEntries(rows.map(([, key, n, list, limit, sort]) => {
+        const movies = list === "paginationMovie";
+        asked.push({ page: 1, limit: Number(limit), filter: variables["f" + n], sort, movies });
+        return [key, catalog.missing === Number(n) ? null : { items: allOf(movies).slice(0, Number(limit)) }];
+      })) }) };
+    }
     asked.push({ ...variables, sort: /sort: (\w+)/.exec(query)?.[1], movies: query.includes("paginationMovie") });
     if (catalog.down && variables.adult) return { body: JSON.stringify({ errors: [{ message: "Too Many Requests" }], data: null }) };
-    const make = query.includes("paginationMovie") ? movie : dorama;
-    const all = Array.from({ length: catalog.total }, (_, i) => ({ ...make("t" + i), overview: "Sinopsis", labels: i >= catalog.total - catalog.adults ? [{ slug: "18" }] : null }));
+    const all = allOf(query.includes("paginationMovie"));
     const from = (variables.page - 1) * variables.limit;
     const list = { count: all.length, pageInfo: { hasNextPage: from + variables.limit < all.length }, items: all.slice(from, from + variables.limit) };
     return { body: JSON.stringify({ data: { list, adults: { count: catalog.adults } } }) };
@@ -750,9 +761,11 @@ test("los +18 no salen ni se cuentan con el codigo bloqueado", async () => {
 
 test("el Top 10 trae diez aunque haya +18 entre los primeros", async () => {
   const api = async (url, init) => {
-    const { query, variables } = JSON.parse(init.body);
-    const items = Array.from({ length: variables?.limit || 1 }, (_, i) => ({ ...(query.includes("paginationMovie") ? movie("p" + i) : dorama("p" + i)), overview: "x", labels: i < 4 ? [{ slug: "18" }] : [] }));
-    return { body: JSON.stringify({ data: { list: { pageInfo: { hasNextPage: true }, items } } }) };
+    const { query } = JSON.parse(init.body);
+    const data = Object.fromEntries([...query.matchAll(/ (l\d+): (\w+)\(page: 1, limit: (\d+)/g)].map(([, key, list, limit]) => [key, {
+      items: Array.from({ length: Number(limit) }, (_, i) => ({ ...(list === "paginationMovie" ? movie : dorama)("p" + i), overview: "x", labels: i < 4 ? [{ slug: "18" }] : [] })),
+    }]));
+    return { body: JSON.stringify({ data }) };
   };
   for (const tab of ["peliculas", "doramas", "variedades"]) {
     fakeKino({ api });
@@ -910,4 +923,68 @@ test("la vista de lista dice los dias, y sin permisos el calendario sale igual",
   await app.press("dia", "6");
   const line = byKey(await app.draw(), "calendario-otras-finde");
   assert.deepEqual(textsOf(line), ["Serie finde", "3 de 12 ep.", "L  M  X  J  V", "S", "D"]);
+});
+
+// ---------- rapidez de las pestañas ----------
+test("una pestaña pide todas sus filas en una sola peticion, y una fila sin datos no tumba a las demas", async () => {
+  const catalog = fakeCatalog({ total: 30 });
+  catalog.missing = 2;
+  const app = await openTab("doramas", TV);
+  const tree = await app.draw();
+  assert.equal(catalog.trips, 1);
+  assert.equal(catalog.asked.length, 9);
+  assert.ok(byKey(tree, "doramas-top") && byKey(tree, "doramas-doramas"));
+  assert.ok(!byKey(tree, "doramas-emision"));
+});
+
+test("al pulsar una pestaña cambian la raya y la barra de carga sin esperar al plugin", async () => {
+  fakeCatalog({ total: 30 });
+  for (const device of [PHONE, TV]) {
+    const app = await openTab("peliculas", device);
+    const tree = await app.draw();
+    assert.deepEqual(byKey(tree, "ir-doramas").onTap, { event: "tab", arg: "doramas", ui: [{ hide: "raya-peliculas" }, { show: "raya-doramas" }, { show: "cargando" }] });
+    assert.equal(byKey(tree, "ir-peliculas").onTap.ui, undefined);
+    assert.equal(byKey(tree, "raya-peliculas").hidden, false);
+    assert.equal(byKey(tree, "raya-doramas").hidden, true);
+    assert.equal(byKey(tree, "cargando").hidden, true);
+    // Kino recuerda que se mostro: la respuesta la quita.
+    assert.deepEqual((await app.press("tab", "doramas")).ui, [{ hide: "cargando" }]);
+  }
+  const catalog = fakeCatalog();
+  const app = await openTab("doramas", TV);
+  catalog.broken = true;
+  const failed = await app.press("tab", "peliculas");
+  assert.ok(failed.state.failed);
+  assert.deepEqual(failed.ui, [{ hide: "cargando" }]);
+});
+
+test("la TV adelanta las demas pestañas de una en una y despues para", async () => {
+  const catalog = fakeCatalog({ total: 30 });
+  const app = await openTab("doramas", TV);
+  let ticks = 0;
+  while ((await app.draw()).every && ticks < 20) {
+    const before = catalog.trips;
+    await app.press("adelantar");
+    assert.ok(catalog.trips - before <= 1);
+    ticks++;
+  }
+  assert.ok(ticks >= 2 && ticks < 20, ticks + " avisos");
+  const before = catalog.trips;
+  for (const tab of ["peliculas", "variedades"]) await app.press("tab", tab);
+  assert.equal(catalog.trips, before);
+  assert.equal((await (await openTab("doramas", PHONE)).draw()).every, undefined);
+});
+
+test("si adelantar falla no se insiste, y la pestaña se pide al pulsarla", async () => {
+  const catalog = fakeCatalog({ total: 30 });
+  const app = await openTab("doramas", TV);
+  catalog.broken = true;
+  for (let i = 0; i < 4; i++) await app.press("adelantar");
+  assert.equal((await app.draw()).every, undefined);
+  const before = catalog.trips;
+  await app.press("adelantar");
+  assert.equal(catalog.trips, before);
+  catalog.broken = false;
+  await app.press("tab", "peliculas");
+  assert.ok(byKey(await app.draw(), "peliculas-top"));
 });

@@ -274,8 +274,8 @@ function parseList(ref) {
   return valid ? list : null;
 }
 
-// Con `counted` llegan tambien cuantos titulos hay y cuantos de ellos son +18: gasta una consulta mas.
-async function listPage(ref, page = 1, timeoutMs, limit = PAGE_SIZE, counted = false) {
+// La consulta de una lista: que se pide, con que filtro y en que orden.
+function queryOf(ref) {
   const wanted = parseList(ref);
   if (!wanted) throw failure("gone", "seccion desconocida: " + ref);
   const { section, genres, country, year, sort } = wanted;
@@ -284,12 +284,31 @@ async function listPage(ref, page = 1, timeoutMs, limit = PAGE_SIZE, counted = f
   if (section === "emision") filter.emision = true;
   else if (!movies) filter.isTVShow = section === "variedades";
   const [query, type, fields] = movies ? ["paginationMovie", "FilterMoviesInput", MOVIE_FIELDS] : ["paginationDorama", "FilterDoramasInput", DORAMA_FIELDS];
-  const { list, adults } = await api(`query($page: Int, $limit: Int, $filter: ${type}${counted ? `, $adult: ${type}` : ""}) { list: ${query}(page: $page, limit: $limit, sort: ${sort}, filter: $filter) { ${counted ? "count " : ""}pageInfo { hasNextPage } items { ${fields} } }${counted ? ` adults: ${query}(page: 1, limit: 1, filter: $adult) { count }` : ""} }`,
-    { page, limit, filter, ...(counted ? { adult: { ...filter, labelSlugs: ["18"] } } : {}) }, timeoutMs);
+  return { query, type, fields, filter, sort };
+}
+
+function listItems(list) {
   uniqueItems(list.items).forEach(rememberCard);
   // Una serie anunciada pero sin capitulos no se puede ver todavia.
-  const items = uniqueItems(list.items.filter((d) => d.number_of_episodes_online !== 0));
-  return { items, more: list.pageInfo.hasNextPage, count: list.count || 0, adults: adults?.count || 0 };
+  return uniqueItems(list.items.filter((d) => d.number_of_episodes_online !== 0));
+}
+
+// Con `counted` llegan tambien cuantos titulos hay y cuantos de ellos son +18: gasta una consulta mas.
+async function listPage(ref, page = 1, timeoutMs, limit = PAGE_SIZE, counted = false) {
+  const { query, type, fields, filter, sort } = queryOf(ref);
+  const { list, adults } = await api(`query($page: Int, $limit: Int, $filter: ${type}${counted ? `, $adult: ${type}` : ""}) { list: ${query}(page: $page, limit: $limit, sort: ${sort}, filter: $filter) { ${counted ? "count " : ""}pageInfo { hasNextPage } items { ${fields} } }${counted ? ` adults: ${query}(filter: $adult) { count }` : ""} }`,
+    { page, limit, filter, ...(counted ? { adult: { ...filter, labelSlugs: ["18"] } } : {}) }, timeoutMs);
+  return { items: listItems(list), more: list.pageInfo.hasNextPage, count: list.count || 0, adults: adults?.count || 0 };
+}
+
+// Varias listas en una sola peticion: Kino solo hace seis a la vez, y por separado las pestañas tardaban el triple.
+// Cada fila enseña diez titulos; se piden mas por si hay +18 o sin estrenar que quitar.
+const TAB_LIMIT = 20;
+async function listRows(lists) {
+  const asked = lists.map(({ ref }) => queryOf(ref));
+  const found = await api(`query(${asked.map(({ type }, i) => `$f${i}: ${type}`).join(", ")}) {${asked.map(({ query, fields, sort }, i) => ` l${i}: ${query}(page: 1, limit: ${TAB_LIMIT}, sort: ${sort}, filter: $f${i}) { items { ${fields} } }`).join("")} }`,
+    Object.fromEntries(asked.map(({ filter }, i) => ["f" + i, filter])));
+  return lists.map((list, i) => ({ id: list.ref.replace(":", "-"), ...list, items: found["l" + i] ? listItems(found["l" + i]) : [] }));
 }
 
 // Fila de una lista; una que falla queda vacia y no tumba a las demas.
@@ -486,13 +505,9 @@ const dateKey = (date) => [date.getFullYear(), date.getMonth() + 1, date.getDate
 
 async function airingSeries(timeoutMs) {
   const fields = DORAMA_FIELDS.replace("status emision", "status emision pause emision_days");
-  const series = [];
-  for (let page = 1; page <= 2; page++) {
-    const { list } = await api(`query($page: Int) { list: paginationDorama(page: $page, limit: 100, sort: _ID_DESC, filter: { emision: true }) { pageInfo { hasNextPage } items { ${fields} } } }`, { page }, timeoutMs);
-    series.push(...list.items);
-    if (!list.pageInfo.hasNextPage) break;
-  }
-  return series;
+  const page = (n) => `paginationDorama(page: ${n}, limit: 100, sort: _ID_DESC, filter: { emision: true }) { items { ${fields} } }`;
+  const { list, next } = await api(`query { list: ${page(1)} next: ${page(2)} }`, undefined, timeoutMs);
+  return [...list.items, ...(next?.items || [])];
 }
 
 // Cuando toca una serie, o null si no se espera nada de ella. El sitio deja "en emision" series ya completas
@@ -541,12 +556,13 @@ async function tabPage(tab) {
     return { stars, rows: withItems([...rows, { id: "proximos", title: "Próximos estrenos", items: soon }]) };
   }
   const kind = { doramas: "doramas", peliculas: "peliculas", variedades: "entretenimiento" }[tab];
-  const rows = filledRows(await Promise.all([
-    listRow(tab + "::::POPULARITY_DESC", "Top 10 más populares", kind, undefined, TOP_SPARE).then((row) => ({ ...row, id: "top", ref: undefined })),
-    listRow(tab, tab === "variedades" ? "Todas las variedades" : "Más recientes", kind),
-    ...(tab === "doramas" ? [listRow("emision", "En emisión", kind)] : []),
-    ...TAB_GENRES[tab].map((slug) => listRow(`${tab}:${slug}`, genreName(slug), kind)),
-  ]), tab);
+  const [top, ...lists] = await listRows([
+    { ref: tab + "::::POPULARITY_DESC", title: "Top 10 más populares", genre: kind },
+    { ref: tab, title: tab === "variedades" ? "Todas las variedades" : "Más recientes", genre: kind },
+    ...(tab === "doramas" ? [{ ref: "emision", title: "En emisión", genre: kind }] : []),
+    ...TAB_GENRES[tab].map((slug) => ({ ref: `${tab}:${slug}`, title: genreName(slug), genre: kind })),
+  ]);
+  const rows = filledRows([{ ...top, id: "top", ref: undefined, items: top.items.slice(0, TOP_SPARE) }, ...lists], tab);
   return { stars: (rows.find((row) => row.id === tab) || rows[0]).items.filter((i) => i.backdrop && !isSoon(i)), rows };
 }
 
@@ -577,6 +593,22 @@ async function loadPage(tab) {
   const page = await tabPage(tab);
   pages.set(tab, { page, at: Date.now() });
   return page;
+}
+
+// En la TV, con la pantalla ya abierta, un temporizador carga las demas pestañas de una en una: al pulsarlas abren al
+// momento. Si una falla se deja de insistir un rato; al pulsarla se vuelve a pedir.
+let stoppedAt = 0;
+const nextTab = () => (Date.now() - stoppedAt < PAGE_TTL ? undefined : TABS.find(({ id }) => !readyPage(id))?.id);
+async function loadAhead() {
+  const tab = nextTab();
+  try {
+    if (tab) await fullPage(tab);
+  } catch (e) {
+    stoppedAt = Date.now();
+    log("adelantar", tab, "fallo:", e.code || "", e.message);
+  }
+  // Se dibuja otra vez solo al terminar, para quitar el temporizador.
+  return nextTab() ? null : { state: { ahead: Date.now() } };
 }
 
 // Recorta al final de una frase si queda bastante texto; si no, en una palabra completa.
@@ -644,16 +676,21 @@ function coverPage(item) {
   };
 }
 
-// El TabBar de Kino puede pintar su propio fondo; estas pestañas son solo texto.
+// El TabBar de Kino puede pintar su propio fondo; estas pestañas son solo texto. La raya va encima del recuadro: en la TV
+// Kino lo dibuja alrededor de todo lo que ocupa la pestaña. Al pulsar, la raya cambia y sale la barra de carga sin esperar al plugin.
 function tabLink({ id, label }, chosen, event = "tab") {
+  const key = (event === "tab" ? "ir-" : event + "-") + id;
+  const on = id === chosen;
   return {
-    type: "Column", key: (event === "tab" ? "ir-" : event + "-") + id, gap: 4, padding: 8, onTap: { event, arg: id },
+    type: "Stack", key, height: 40, borderRadius: "medium",
+    onTap: { event, arg: id, ...(event === "tab" && !on ? { ui: [{ hide: "raya-" + chosen }, { show: "raya-" + id }, { show: "cargando" }] } : {}) },
     children: [
-      { type: "Text", text: label, style: "h5", opacity: id === chosen ? 1 : 0.75 },
-      { type: "Stack", height: 16, width: 24, children: id === chosen ? [{ type: "Divider", color: "primary", positioned: { top: 0, left: 0, right: 0 } }] : [] },
+      { type: "Text", text: label, style: "h5", maxLines: 1, opacity: on ? 1 : 0.75, padding: { start: 12, end: 12, top: 4 } },
+      { type: "Divider", key: event === "tab" ? "raya-" + id : undefined, color: "primary", hidden: !on, positioned: { left: 12, right: 12, bottom: 4 } },
     ],
   };
 }
+const LOADING_BAR = { type: "LinearProgressIndicator", key: "cargando", hidden: true };
 
 // Los siete dias desde hoy, y una frase si en el elegido no toca nada. Para un Kino sin tarjetas propias.
 function dayPicker(day, rows) {
@@ -697,7 +734,7 @@ function immersiveScreen(tab, view, failed, { device, insets, caps }) {
     body: {
       type: "SingleChildScrollView", key: "cuerpo-" + (view?.key || tab),
       children: [
-        { type: "Stack", fill: true, children: [stage, ...header] },
+        { type: "Stack", fill: true, children: [stage, ...header, { ...LOADING_BAR, positioned: { top: top + (tv ? 44 : 88), left: 16, right: 16 } }] },
         { type: "Column", fill: true, gap: 24, padding: { start: side, end: side, top: 16, bottom: 48 }, children: below },
         ...(view?.popups || []),
       ],
@@ -1468,6 +1505,7 @@ function tvScreen(tab, view, failed, caps) {
     type: "Scaffold", immersive: true,
     ...(caps.includes("lifecycle") ? { lifecycle: { show: "show" } } : {}),
     ...(view?.back ? { onBack: view.back } : {}),
+    ...(view && nextTab() ? { every: { ms: 1000, event: "adelantar" } } : {}),
     body: {
       type: "Column", fill: true,
       children: [{
@@ -1500,6 +1538,7 @@ function tvScreen(tab, view, failed, caps) {
               { type: "IconButton", icon: "search", labelText: "Buscar en Doramasia", onPressed: { go: { search: { q: "" } } } },
             ],
           },
+          { ...LOADING_BAR, positioned: { top: 60, left: 48, right: 48 } },
         ],
       }, ...(view?.popups || [])],
     },
@@ -1884,6 +1923,7 @@ async function cardView(tab, state, { tv, unlocked }) {
 // Kino ignora el `focus` de la respuesta al volver de una ficha, pero respeta `autofocus`: se deja en la tarjeta abierta
 // y, tras "Ver más", en la primera nueva.
 function landOn(view, key) {
+  if (!key) return view;
   const nodes = [];
   const walk = (node) => {
     if (Array.isArray(node)) return node.forEach(walk);
@@ -1892,7 +1932,7 @@ function landOn(view, key) {
     Object.values(node).forEach(walk);
   };
   walk(view);
-  const card = key && nodes.find((node) => node.key === key && node.onTap);
+  const card = nodes.find((node) => node.key === key && node.onTap);
   if (!card) return view;
   for (const node of nodes) delete node.autofocus;
   card.autofocus = true;
@@ -1941,6 +1981,8 @@ export async function screenEvent(event) {
   // El aviso de "hoy toca" abre el calendario.
   if (event.name === "open" && event.route?.args?.calendario === true) event = { ...event, state: { ...event.state, tab: "calendario" } };
   const answer = await answerEvent(event);
+  // Kino recuerda lo que enseño la pulsacion: la barra de carga hay que quitarla, tambien si fallo.
+  if (event.name === "tab") return { ...answer, ui: [{ hide: "cargando" }] };
   return event.name === "open" ? { ...answer, ...newsDialog(event.route) } : answer;
 }
 
@@ -1958,6 +2000,7 @@ async function answerEvent({ name, arg, value, state, device, caps, adultsUnlock
     // Las demas pestañas no cambian al volver.
     return ["inicio", "calendario"].includes(tabOf(state.tab)) ? { state: { shown: Date.now() } } : null;
   }
+  if (name === "adelantar") return loadAhead();
   if (name === "abrir") {
     const { key, go } = JSON.parse(arg);
     return { state: { opened: key }, go };
