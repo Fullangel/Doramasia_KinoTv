@@ -577,7 +577,8 @@ test("la pantalla enseña el dia elegido, sin +18, y al pasar la medianoche camb
     fakeWeek();
     const plugin = await load();
     const { state } = await plugin.screenEvent({ name: "tab", arg: "calendario", state: {}, ...device });
-    const draw = async (more) => JSON.stringify(await plugin.screen({ state: { ...state, ...more }, ...device }));
+    // En la TV cada dia lleva ademas los datos de su primera serie, que no es lo que se lista.
+    const draw = async (more) => JSON.stringify(await plugin.screen({ state: { ...state, ...more }, ...device }), (key, value) => (key === "focusData" ? undefined : value));
     const today = await draw();
     for (const name of ["Serie jueves", "Serie diaria", "Serie libre"]) assert.ok(today.includes(name), name);
     assert.doesNotMatch(today, /Serie (viernes|adulta|finde)/);
@@ -621,4 +622,291 @@ test("el aviso de hoy cabe en una tarea y abre el calendario", async (t) => {
   assert.ok(requests.length <= 10 && requests.reduce((sum, r) => sum + r.timeoutMs, 0) < 20000);
   const answer = await (await load()).screenEvent({ name: "open", state: {}, device: "phone", caps: ["immersive"], route: { name: "main", params: {}, args: posted[0].go.screen.args } });
   assert.equal(answer.state.tab, "calendario");
+});
+
+// ---------- filtros y calendario nuevo ----------
+const PHONE = { device: "phone", caps: ["immersive", "lifecycle"], insets: { top: 32 } };
+const TV = { device: "tv", caps: ["immersive", "focusDetails", "lifecycle"] };
+function nodesOf(tree, found = []) {
+  if (Array.isArray(tree)) tree.forEach((n) => nodesOf(n, found));
+  else if (tree && typeof tree === "object") {
+    if (tree.type) found.push(tree);
+    for (const key of ["body", "children", "fallback"]) nodesOf(tree[key], found);
+  }
+  return found;
+}
+const textsOf = (tree) => nodesOf(tree).filter((n) => n.type === "Text").map((n) => n.text);
+const byKey = (tree, key) => nodesOf(tree).find((n) => n.key === key);
+const depthOf = (n) => 1 + Math.max(0, ...[n.body, ...(n.children || [])].filter(Boolean).map(depthOf));
+// Catalogo de mentira: `total` titulos, los `adults` ultimos +18. Apunta las variables de cada lista.
+function fakeCatalog({ total = 3, adults = 0, down, storage } = {}) {
+  const asked = [];
+  const catalog = { total, adults, down, asked };
+  const api = async (url, { body }) => {
+    const { query, variables } = JSON.parse(body);
+    if (/ n0: /.test(query)) return { body: JSON.stringify({ data: Object.fromEntries([...query.matchAll(/ ([na]\d+): /g)].map(([, key]) => [key, { count: key[0] === "n" ? 50 : 8 }])) }) };
+    asked.push({ ...variables, sort: /sort: (\w+)/.exec(query)?.[1], movies: query.includes("paginationMovie") });
+    if (catalog.down && variables.adult) return { body: JSON.stringify({ errors: [{ message: "Too Many Requests" }], data: null }) };
+    const make = query.includes("paginationMovie") ? movie : dorama;
+    const all = Array.from({ length: catalog.total }, (_, i) => ({ ...make("t" + i), overview: "Sinopsis", labels: i >= catalog.total - catalog.adults ? [{ slug: "18" }] : null }));
+    const from = (variables.page - 1) * variables.limit;
+    const list = { count: all.length, pageInfo: { hasNextPage: from + variables.limit < all.length }, items: all.slice(from, from + variables.limit) };
+    return { body: JSON.stringify({ data: { list, adults: { count: catalog.adults } } }) };
+  };
+  return Object.assign(catalog, fakeKino({ api, storage }));
+}
+// Una pantalla abierta: `press` manda un evento y aplica el estado como Kino.
+async function openTab(tab, device, plugin) {
+  plugin ||= await load();
+  const app = { state: {}, plugin };
+  app.press = async (name, arg, more) => {
+    const answer = await plugin.screenEvent({ name, arg, state: app.state, ...device, ...more });
+    app.state = Object.fromEntries(Object.entries({ ...app.state, ...answer?.state }).filter(([, v]) => v !== null));
+    return answer;
+  };
+  app.draw = (more) => plugin.screen({ state: app.state, ...device, ...more });
+  await app.press("tab", tab);
+  return app;
+}
+const refOfLast = ({ asked }) => asked.at(-1).filter;
+
+test("un genero rapido se aplica, otro lo sustituye y el mismo lo quita", async () => {
+  for (const device of [PHONE, TV]) {
+    const catalog = fakeCatalog();
+    const app = await openTab("peliculas", device);
+    assert.ok(byKey(await app.draw(), "peliculas-top"));
+    await app.press("genero", "romance");
+    assert.deepEqual(refOfLast(catalog), { commingSoon: false, genreSlugs: ["romance"] });
+    assert.equal(catalog.asked.at(-1).sort, "POPULARITY_DESC");
+    const tree = await app.draw();
+    assert.equal(byKey(tree, "genero-romance").background, "primary");
+    assert.ok(textsOf(tree).includes("3 películas"));
+    assert.equal(tree.onBack, "atras");
+    await app.press("genero", "comedia");
+    assert.deepEqual(app.state.filter.picks, [["g", "comedia"]]);
+    // Sin foco pedido, en la TV va al primer resultado.
+    if (device === TV) assert.equal(nodesOf(await app.draw()).find((n) => n.autofocus).key, "peliculas-resultado-t0");
+    await app.press("genero", "comedia");
+    assert.equal(app.state.filter, undefined);
+    assert.equal((await app.draw()).onBack, undefined);
+  }
+});
+
+test("los filtros se combinan, y pais y año admiten uno solo", async () => {
+  const catalog = fakeCatalog();
+  const app = await openTab("doramas", PHONE);
+  for (const pick of ["g:romance", "c:japon", "g:comedia", "c:corea", "y:2024"]) await app.press("elegir", pick);
+  assert.deepEqual(refOfLast(catalog), { commingSoon: false, genreSlugs: ["comedia", "romance"], country: "corea", year: "2024", isTVShow: false });
+  await app.press("orden", "RATING_DESC");
+  assert.equal(catalog.asked.at(-1).sort, "RATING_DESC");
+  const tree = await app.draw();
+  assert.deepEqual(nodesOf(tree).map((n) => n.key).filter((k) => k?.startsWith("quitar-")), ["quitar-g-romance", "quitar-g-comedia", "quitar-c-corea", "quitar-y-2024"]);
+  const before = catalog.asked.length;
+  await app.press("quitar", "y:2024");
+  await app.press("elegir", "y:2024");
+  assert.equal(catalog.asked.length, before + 1, "la combinacion ya vista no se pide otra vez");
+  await app.press("atras");
+  assert.equal(app.state.filter, undefined);
+});
+
+test("sin coincidencias se ofrece quitar lo ultimo elegido", async () => {
+  const catalog = fakeCatalog();
+  const app = await openTab("peliculas", PHONE);
+  await app.press("elegir", "g:terror");
+  catalog.total = 0;
+  await app.press("elegir", "c:indonesia");
+  const tree = await app.draw();
+  assert.equal(nodesOf(tree).find((n) => n.type === "emptyState").title, "No hay películas con estos filtros");
+  await app.press("panel");
+  const button = byKey(await app.draw(), "ver");
+  assert.deepEqual([button.labelText, button.onPressed], ["Quitar «Indonesia»", { event: "quitar", arg: "" }]);
+  await app.press("quitar", "");
+  assert.deepEqual(app.state.filter.picks, [["g", "terror"]]);
+});
+
+test("los +18 no salen ni se cuentan con el codigo bloqueado", async () => {
+  fakeCatalog({ total: 60, adults: 5 });
+  const app = await openTab("peliculas", PHONE);
+  await app.press("panel");
+  const tile = async (more) => textsOf(byKey(await app.draw(more), "elegir-g-drama"));
+  assert.deepEqual(await tile(), ["Drama", "42 películas"]);
+  assert.deepEqual(await tile({ adultsUnlocked: true }), ["Drama", "50 películas"]);
+  await app.press("elegir", "g:drama");
+  assert.deepEqual(await tile(), ["Drama"]);
+  assert.equal(byKey(await app.draw(), "ver").labelText, "Ver 55 películas");
+  await app.press("ver");
+  await app.press("mas");
+  const locked = await app.draw();
+  assert.ok(textsOf(locked).includes("55 películas"));
+  assert.equal(byKey(locked, "ver-mas"), undefined);
+  assert.ok(textsOf(await app.draw({ adultsUnlocked: true })).includes("60 películas"));
+  // Si todo lo que coincide es +18, para la persona no hay nada.
+  fakeCatalog({ total: 2, adults: 2 });
+  const other = await openTab("peliculas", TV);
+  await other.press("genero", "romance");
+  assert.ok(nodesOf(await other.draw()).some((n) => n.type === "emptyState"));
+});
+
+test("el Top 10 trae diez aunque haya +18 entre los primeros", async () => {
+  const api = async (url, init) => {
+    const { query, variables } = JSON.parse(init.body);
+    const items = Array.from({ length: variables?.limit || 1 }, (_, i) => ({ ...(query.includes("paginationMovie") ? movie("p" + i) : dorama("p" + i)), overview: "x", labels: i < 4 ? [{ slug: "18" }] : [] }));
+    return { body: JSON.stringify({ data: { list: { pageInfo: { hasNextPage: true }, items } } }) };
+  };
+  for (const tab of ["peliculas", "doramas", "variedades"]) {
+    fakeKino({ api });
+    const app = await openTab(tab, TV);
+    const row = byKey(await app.draw(), tab + "-top");
+    assert.equal(row.children[0].children.length, 10);
+    assert.ok(textsOf(await app.draw()).includes("Top 10 más populares"));
+  }
+});
+
+test("cada seccion ofrece sus opciones y los años parten del actual", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2027, 0, 1, 12) });
+  const expected = { peliculas: ["2020-27", "2010-19", "2000-09", "Antes"], doramas: ["2020-27", "2010-19", "2000-09", "Antes"], variedades: ["2020-27", "2015-19"] };
+  for (const [tab, decades] of Object.entries(expected)) {
+    fakeCatalog();
+    const app = await openTab(tab, TV);
+    await app.press("panel");
+    const tree = await app.draw();
+    assert.match(nodesOf(tree).find((n) => n.autofocus).key, /^elegir-g-/);
+    const keys = nodesOf(tree).map((n) => n.key).filter(Boolean);
+    assert.equal(new Set(keys).size, keys.length);
+    assert.deepEqual(keys.filter((k) => k.startsWith("decada-")).map((k) => textsOf(byKey(tree, k))[0]), decades);
+    assert.equal(keys.find((k) => k.startsWith("elegir-y-")), "elegir-y-2027");
+    assert.equal(keys.includes("elegir-g-terror"), tab !== "variedades");
+    assert.equal(keys.includes("elegir-c-indonesia"), tab !== "variedades");
+    // Toda opcion de genero tiene nombre y la API la conoce.
+    for (const key of keys.filter((k) => k.startsWith("elegir-g-"))) {
+      const slug = key.slice("elegir-g-".length);
+      assert.notEqual(textsOf(byKey(tree, key))[0], slug);
+      await app.plugin.browse(`${tab}:${slug}`);
+    }
+    await app.press("decada", "1");
+    assert.ok(byKey(await app.draw(), "elegir-y-2019"));
+    assert.deepEqual(await app.press("atras"), { state: { opened: null, panel: null } });
+    assert.equal(nodesOf(await app.draw()).find((n) => n.autofocus).key, "filtrar");
+  }
+});
+
+test("si la API rechaza un filtro se conserva lo elegido y no se insiste", async () => {
+  for (const device of [PHONE, TV]) {
+    const catalog = fakeCatalog();
+    const app = await openTab("peliculas", device);
+    catalog.down = true;
+    const answer = await app.press("elegir", "g:drama");
+    assert.match(answer.toast, /demasiadas consultas/);
+    assert.deepEqual(app.state.filter.picks, [["g", "drama"]]);
+    const asked = catalog.asked.length;
+    const tree = await app.draw();
+    await app.draw();
+    assert.equal(catalog.asked.length, asked);
+    assert.ok(nodesOf(tree).some((n) => n.type === "errorState"));
+    await app.press("panel");
+    assert.equal(byKey(await app.draw(), "ver").labelText, "Ver películas");
+    await app.press("ver");
+    catalog.down = false;
+    await app.press("retry");
+    assert.ok(textsOf(await app.draw()).includes("3 películas"));
+  }
+});
+
+test("con el motor de Kino reiniciado los filtros se cargan desde el estado", async () => {
+  fakeCatalog();
+  const app = await openTab("doramas", TV);
+  await app.press("genero", "romance");
+  const fresh = await load();
+  assert.ok(textsOf(await fresh.screen({ state: app.state, ...TV })).includes("3 doramas"));
+  // Un estado que no se entiende no rompe la pantalla.
+  assert.ok((await fresh.screen({ state: { tab: "doramas", filter: { picks: [["g", "inventado"]] } }, ...TV })).type);
+});
+
+test("la lista de Kino abre con los mismos filtros", async () => {
+  const catalog = fakeCatalog({ total: 200 });
+  const app = await openTab("peliculas", PHONE);
+  await app.press("elegir", "g:romance");
+  await app.press("elegir", "c:corea");
+  assert.deepEqual(byKey(await app.draw(), "ver-mas").onPressed, { event: "mas" });
+  await app.press("mas");
+  const { ref, title } = byKey(await app.draw(), "ver-mas").onPressed.go.browse;
+  assert.equal(title, "Películas · Romance · Corea");
+  const list = await app.plugin.browse(ref, "3");
+  assert.equal(list.next, "4");
+  assert.deepEqual([refOfLast(catalog), catalog.asked.at(-1).sort], [{ commingSoon: false, genreSlugs: ["romance"], country: "corea" }, "POPULARITY_DESC"]);
+  for (const bad of ["peliculas:inventado", "peliculas:::20x4", "peliculas::marte", "peliculas::::DROP", "otra"]) await assert.rejects(app.plugin.browse(bad), { code: "not_found" });
+});
+
+test("ninguna pantalla nueva pasa de los limites de Kino", async (t) => {
+  freeze(t);
+  for (const device of [PHONE, TV]) {
+    fakeCatalog({ total: 200 });
+    const app = await openTab("peliculas", device);
+    const check = async (what) => {
+      const tree = await app.draw();
+      const all = nodesOf(tree);
+      assert.ok(all.length <= 600, `${device.device} ${what}: ${all.length} nodos`);
+      assert.ok(depthOf(tree) <= 10, `${what}: profundidad ${depthOf(tree)}`);
+      const keys = all.map((n) => n.key).filter(Boolean);
+      assert.equal(new Set(keys).size, keys.length, what + ": claves repetidas");
+    };
+    await check("entrada");
+    await app.press("genero", "romance");
+    await app.press("mas");
+    await app.press("elegir", "c:corea");
+    await app.press("mas");
+    await check("resultados");
+    await app.press("panel");
+    await check("panel");
+    const many = Array.from({ length: 90 }, (_, i) => airing("s" + i, i < 30 ? ["Jueves"] : i < 60 ? ["A Diario"] : [], { overview: "x" }));
+    const catalog = WEEKLY.splice(0, WEEKLY.length, ...many);
+    try {
+      for (const list of [false, true]) {
+        fakeWeek({ storage: new Map([["calendario", JSON.stringify({ list })]]) });
+        Object.assign(app, await openTab("calendario", device));
+        await check("calendario " + list);
+      }
+    } finally {
+      WEEKLY.splice(0, WEEKLY.length, ...catalog);
+    }
+  }
+});
+
+test("el calendario pone primero lo que se sigue y guarda los ajustes", async (t) => {
+  freeze(t);
+  for (const device of [PHONE, TV]) {
+    const { storage } = fakeWeek({ saved: ["Serie veterana", "Serie finde"] });
+    const app = await openTab("calendario", device);
+    const tree = await app.draw();
+    const titles = textsOf(tree);
+    assert.ok(titles.indexOf("Tuyas, hoy") < titles.indexOf("También hoy"));
+    assert.ok(byKey(tree, "calendario-mias-veterana"));
+    assert.ok(byKey(tree, "calendario-otras-jueves"));
+    assert.match(JSON.stringify(tree), /La sigues · Sale los jueves · 3 de 12 ep\./);
+    await app.press("ajuste", "mine", { value: true });
+    await app.press("dia", "5");
+    const mine = textsOf(await app.draw());
+    assert.ok(mine.includes("Nada tuyo el viernes"));
+    assert.ok(!mine.includes("Serie viernes"));
+    // Lo guardado vale al volver a abrir.
+    fakeWeek({ saved: ["Serie finde"], storage });
+    const again = await openTab("calendario", device);
+    assert.ok(textsOf(await again.draw()).includes("Nada tuyo hoy"));
+    const back = await again.press("ajuste", "mine:0");
+    assert.equal(back.state.inputs["ajuste-mine"], false);
+    assert.ok(textsOf(await again.draw()).includes("Serie jueves"));
+    await again.press("ajuste", "daily", { value: false });
+    assert.ok(!textsOf(await again.draw()).includes("A diario"));
+  }
+});
+
+test("la vista de lista dice los dias, y sin permisos el calendario sale igual", async (t) => {
+  freeze(t);
+  fakeWeek({ storage: new Map([["calendario", '{"list":true}']]) });
+  delete kino.library;
+  delete kino.progress;
+  const app = await openTab("calendario", PHONE);
+  await app.press("dia", "6");
+  const line = byKey(await app.draw(), "calendario-otras-finde");
+  assert.deepEqual(textsOf(line), ["Serie finde", "3 de 12 ep.", "L  M  X  J  V", "S", "D"]);
 });

@@ -248,23 +248,48 @@ const GENRES = [
   ["ciencia-ficcion", "Ciencia ficción"], ["familia", "Familia"], ["aventura", "Aventura"],
   ["terror", "Terror"], ["history", "Historia"], ["animacion", "Animación"],
 ];
+// Los demas generos del catalogo: solo en los filtros.
+const MORE_GENRES = [
+  ["music", "Música"], ["documental", "Documental"], ["politica", "Política"], ["war", "Bélica"],
+  ["tv-movie", "Película de TV"], ["western", "Western"], ["reality", "Reality"],
+];
+const COUNTRIES = [
+  ["corea", "Corea"], ["japon", "Japón"], ["china", "China"], ["tailandia", "Tailandia"],
+  ["taiwan", "Taiwán"], ["hong-kong", "Hong Kong"], ["filipinas", "Filipinas"], ["indonesia", "Indonesia"],
+];
+const SORTS = [
+  ["POPULARITY_DESC", "Más populares"], ["RATING_DESC", "Mejor valoradas"],
+  ["_ID_DESC", "Recién agregadas"], ["NAME_ASC", "De la A a la Z"],
+];
 const PAGE_SIZE = 30;
 
-// Refs de lista: "doramas", "peliculas", "variedades", "emision", o con genero: "doramas:romance".
-async function listPage(ref, page = 1, timeoutMs, limit = PAGE_SIZE) {
-  const [section, genre] = ref.split(":");
+// Refs de lista: "doramas", "peliculas", "variedades", "emision", o con filtros: "doramas:romance" y, entera,
+// "peliculas:comedia,romance:corea:2024:RATING_DESC". Es null si pide algo que no existe.
+function parseList(ref) {
+  const [section, genres = "", country = "", year = "", sort = ""] = String(ref).split(":");
+  const list = { section, genres: genres.split(",").filter(Boolean), country, year, sort: sort || "_ID_DESC" };
+  const known = (options, id) => options.some(([o]) => o === id);
+  const valid = (section === "emision" || known(SECTIONS, section)) && list.genres.every((g) => known(GENRES, g) || known(MORE_GENRES, g))
+    && (!country || known(COUNTRIES, country)) && /^(\d{4})?$/.test(year) && known(SORTS, list.sort);
+  return valid ? list : null;
+}
+
+// Con `counted` llegan tambien cuantos titulos hay y cuantos de ellos son +18: gasta una consulta mas.
+async function listPage(ref, page = 1, timeoutMs, limit = PAGE_SIZE, counted = false) {
+  const wanted = parseList(ref);
+  if (!wanted) throw failure("gone", "seccion desconocida: " + ref);
+  const { section, genres, country, year, sort } = wanted;
   const movies = section === "peliculas";
-  const filter = { commingSoon: false, ...(genre ? { genreSlugs: [genre] } : {}) };
+  const filter = { commingSoon: false, ...(genres.length ? { genreSlugs: genres } : {}), ...(country ? { country } : {}), ...(year ? { year } : {}) };
   if (section === "emision") filter.emision = true;
   else if (!movies) filter.isTVShow = section === "variedades";
-  const { list } = await api(movies
-    ? `query($page: Int, $limit: Int, $filter: FilterMoviesInput) { list: paginationMovie(page: $page, limit: $limit, sort: _ID_DESC, filter: $filter) { pageInfo { hasNextPage } items { ${MOVIE_FIELDS} } } }`
-    : `query($page: Int, $limit: Int, $filter: FilterDoramasInput) { list: paginationDorama(page: $page, limit: $limit, sort: _ID_DESC, filter: $filter) { pageInfo { hasNextPage } items { ${DORAMA_FIELDS} } } }`,
-  { page, limit, filter }, timeoutMs);
+  const [query, type, fields] = movies ? ["paginationMovie", "FilterMoviesInput", MOVIE_FIELDS] : ["paginationDorama", "FilterDoramasInput", DORAMA_FIELDS];
+  const { list, adults } = await api(`query($page: Int, $limit: Int, $filter: ${type}${counted ? `, $adult: ${type}` : ""}) { list: ${query}(page: $page, limit: $limit, sort: ${sort}, filter: $filter) { ${counted ? "count " : ""}pageInfo { hasNextPage } items { ${fields} } }${counted ? ` adults: ${query}(page: 1, limit: 1, filter: $adult) { count }` : ""} }`,
+    { page, limit, filter, ...(counted ? { adult: { ...filter, labelSlugs: ["18"] } } : {}) }, timeoutMs);
   uniqueItems(list.items).forEach(rememberCard);
   // Una serie anunciada pero sin capitulos no se puede ver todavia.
   const items = uniqueItems(list.items.filter((d) => d.number_of_episodes_online !== 0));
-  return { items, more: list.pageInfo.hasNextPage };
+  return { items, more: list.pageInfo.hasNextPage, count: list.count || 0, adults: adults?.count || 0 };
 }
 
 // Fila de una lista; una que falla queda vacia y no tumba a las demas.
@@ -438,8 +463,14 @@ const TABS = [{ id: "inicio", label: "Inicio" }, ...SECTIONS.map(([id, label]) =
 const TAB_GENRES = {
   doramas: ["romance", "comedia", "fantasia", "accion", "misterio", "thriller"],
   peliculas: ["romance", "comedia", "drama", "accion", "terror"],
-  variedades: [],
+  variedades: ["music", "comedia", "drama"],
 };
+const genreName = (slug) => [...GENRES, ...MORE_GENRES].find(([g]) => g === slug)?.[1];
+// Filas con puesto: la portada trae la de tendencias y cada seccion la suya. Se piden algunos de mas por si
+// hay +18 que quitar.
+const isTop = (row) => row.id === "tendencias" || row.id === "top";
+const TOP_SPARE = 16;
+const topTen = (rows) => rows.map((row) => (isTop(row) ? { ...row, items: row.items.slice(0, 10) } : row));
 
 function heroOf(item) {
   if (!item) return undefined;
@@ -483,13 +514,14 @@ function planOf(d, now) {
   };
 }
 
-async function calendarRows() {
+// Filas del calendario y, de cada serie, que dias sale.
+async function calendarPage() {
   const now = new Date();
   const plans = (await airingSeries()).map((d) => planOf(d, now)).filter(Boolean);
   // Una serie que se estrena mas adelante no toca todavia.
   const itemsOn = (date, wanted) => plans.filter((p) => wanted(p) && (!p.premiere || p.premiere <= dateKey(date))).map((p) => p.item);
   const week = WEEK.map((_, i) => addDays(now, i));
-  return [
+  const rows = [
     ...week.map((date, i) => {
       const day = date.getDay();
       const name = WEEK[day].toLowerCase();
@@ -498,22 +530,24 @@ async function calendarRows() {
     { id: "diario", title: "A diario", items: itemsOn(now, (p) => p.daily) },
     { id: "sin-dia", title: "Sin día fijo", items: itemsOn(week[6], (p) => !p.daily && !p.days.length) },
   ];
+  return { stars: [], rows: filledRows(rows, "calendario"), plans: new Map(plans.map(({ item, days, daily }) => [item.id, { days, daily }])) };
 }
 
 // Destacados y filas de una pestaña: los usan la seccion y la pantalla propia.
 async function tabPage(tab) {
-  if (tab === "calendario") return { stars: [], rows: filledRows(await calendarRows(), tab) };
+  if (tab === "calendario") return calendarPage();
   if (tab === "inicio") {
     const { rows, stars, soon } = await frontPage();
     return { stars, rows: withItems([...rows, { id: "proximos", title: "Próximos estrenos", items: soon }]) };
   }
   const kind = { doramas: "doramas", peliculas: "peliculas", variedades: "entretenimiento" }[tab];
   const rows = filledRows(await Promise.all([
+    listRow(tab + "::::POPULARITY_DESC", "Top 10 más populares", kind, undefined, TOP_SPARE).then((row) => ({ ...row, id: "top", ref: undefined })),
     listRow(tab, tab === "variedades" ? "Todas las variedades" : "Más recientes", kind),
     ...(tab === "doramas" ? [listRow("emision", "En emisión", kind)] : []),
-    ...TAB_GENRES[tab].map((slug) => listRow(`${tab}:${slug}`, GENRES.find(([g]) => g === slug)[1], kind)),
+    ...TAB_GENRES[tab].map((slug) => listRow(`${tab}:${slug}`, genreName(slug), kind)),
   ]), tab);
-  return { stars: rows[0].items.filter((i) => i.backdrop && !isSoon(i)), rows };
+  return { stars: (rows.find((row) => row.id === tab) || rows[0]).items.filter((i) => i.backdrop && !isSoon(i)), rows };
 }
 
 const tabOf = (tab) => (TABS.some((t) => t.id === tab) ? tab : "inicio");
@@ -522,7 +556,7 @@ export const section = guarded(async ({ tab }) => {
   const chosen = tabOf(tab);
   const { stars, rows } = await tabPage(chosen);
   const featured = chosen === "inicio" ? withItems([{ id: "destacados", title: "Destacados", items: stars }]) : [];
-  return { tabs: TABS, tab: chosen, hero: heroOf(stars.find((i) => !isAdult(i))), rows: [...featured, ...rows] };
+  return { tabs: TABS, tab: chosen, hero: heroOf(stars.find((i) => !isAdult(i))), rows: [...featured, ...(chosen === "inicio" ? rows : topTen(rows))] };
 });
 
 // ---------- pantalla propia ----------
@@ -590,7 +624,7 @@ const STAGE_HEIGHT = { compact: 480, expanded: 400 };
 
 function coverPage(item) {
   const { id, title } = item;
-  const facts = [...(item.badges || []), ...(item.genres || [])].slice(0, 4).join("  ·  ");
+  const facts = item.facts?.join(" · ") || [...(item.badges || []), ...(item.genres || [])].slice(0, 4).join("  ·  ");
   return {
     type: "Stack", key: "portada-" + id, fill: true, height: STAGE_HEIGHT,
     children: [
@@ -621,25 +655,27 @@ function tabLink({ id, label }, chosen, event = "tab") {
   };
 }
 
-// Los siete dias desde hoy, y una frase si en el elegido no toca nada.
-function dayPicker(day, rows, tv) {
-  const side = tv ? 48 : 8;
+// Los siete dias desde hoy, y una frase si en el elegido no toca nada. Para un Kino sin tarjetas propias.
+function dayPicker(day, rows) {
   const today = new Date().getDay();
   const days = WEEK.map((_, i) => (today + i) % 7).map((n, i) => ({ id: String(n), label: i ? WEEK[n].slice(0, 3) : "Hoy" }));
   return [
-    { type: "SingleChildScrollView", key: "dias", direction: "horizontal", children: [{ type: "Row", gap: 4, padding: { start: side, end: side }, children: days.map((d) => tabLink(d, String(day), "dia")) }] },
+    { type: "SingleChildScrollView", key: "dias", direction: "horizontal", children: [{ type: "Row", gap: 4, padding: { start: 8, end: 8 }, children: days.map((d) => tabLink(d, String(day), "dia")) }] },
     ...(rows.some((row) => row.id === "dia-" + day) ? []
-      : [{ type: "Text", text: `No hay capítulos previstos para ${day === today ? "hoy" : "el " + WEEK[day].toLowerCase()}.`, style: "p", margin: { start: tv ? 48 : 16 } }]),
+      : [{ type: "Text", text: nothingOn(day), style: "p", margin: { start: 16 } }]),
   ];
 }
+const onDay = (day) => (day === new Date().getDay() ? "hoy" : "el " + WEEK[day].toLowerCase());
+const nothingOn = (day) => `No hay capítulos previstos para ${onDay(day)}.`;
 const dayOf = (state) => (state.day >= 0 && state.day <= 6 && state.day !== null ? Number(state.day) : new Date().getDay());
 // Del calendario solo se ve el dia elegido, con lo que no tiene un dia concreto debajo.
 const dayRows = (tab, rows, day) => (tab === "calendario" ? rows.filter((row) => !row.id.startsWith("dia-") || row.id === "dia-" + day) : rows);
 
-function immersiveScreen(tab, page, failed, { device, insets, caps }) {
+// `view` trae lo que se dibuja bajo la portada; es null mientras carga o si fallo.
+function immersiveScreen(tab, view, failed, { device, insets, caps }) {
   const tv = device === "tv";
   const top = (insets?.top || 0) + (tv ? 16 : 4);
-  const links = { type: "SingleChildScrollView", direction: "horizontal", children: [{ type: "Row", gap: 4, children: TABS.map((t) => tabLink(t, tab)) }] };
+  const links = { type: "SingleChildScrollView", key: "pestanas", direction: "horizontal", children: [{ type: "Row", gap: 4, children: TABS.map((t) => tabLink(t, tab)) }] };
   const search = { type: "IconButton", icon: "search", labelText: "Buscar en Doramasia", onPressed: { go: { search: { q: "" } } } };
   // La esquina derecha queda libre: ahi dibuja Kino su boton de cerrar.
   const header = tv
@@ -648,23 +684,22 @@ function immersiveScreen(tab, page, failed, { device, insets, caps }) {
       { type: "Row", crossAxisAlignment: "center", positioned: { top, left: 16, right: 56 }, children: [LOGO_IMAGE, { type: "Spacer", flex: 1 }, search] },
       { ...links, positioned: { top: top + 48, left: 8, right: 0 } },
     ];
-  const stars = page?.stars.slice(0, MAX_STARS) || [];
+  const stars = failed ? [] : view?.stars.slice(0, MAX_STARS) || [];
   let stage = { type: "SizedBox", height: 160, fill: true };
-  if (tab === "calendario") stage = { type: "SizedBox", height: 120, fill: true };
-  else if (stars.length) stage = { type: "PageView", key: "destacados-" + tab, autoPlayMs: 7000, children: stars.map(coverPage) };
-  else if (!page && !failed) stage = { type: "Skeleton", shape: "block", height: STAGE_HEIGHT, fill: true };
-  // En el celular los destacados ya pasan solos arriba: no se repiten en una fila.
-  const cards = !tv && page && !failed && page.rows.filter((row) => row.id !== "destacados" || !stars.length).map((row) => (tab === "calendario" ? cardGrid(tab, row) : cardRow(tab, row, false)));
-  const below = failed ? failedNodes(failed) : page ? [...page.picker, ...(cards || railsOf(tab, page.rows))] : SKELETON.slice(1);
-  const side = cards ? 0 : 16;
+  if (stars.length) stage = { type: "PageView", key: "destacados-" + (view.key || tab), autoPlayMs: 7000, children: stars.map(coverPage) };
+  else if (!view && !failed && tab !== "calendario") stage = { type: "Skeleton", shape: "block", height: STAGE_HEIGHT, fill: true };
+  const below = failed ? failedNodes(failed) : view ? [...view.picker, ...view.nodes] : SKELETON.slice(1);
+  const side = view?.cards && !failed ? 0 : 16;
   return {
     type: "Scaffold", immersive: true,
-    ...(cards && caps.includes("lifecycle") ? { lifecycle: { show: "show" } } : {}),
+    ...(view?.cards && caps.includes("lifecycle") ? { lifecycle: { show: "show" } } : {}),
+    ...(view?.back ? { onBack: view.back } : {}),
     body: {
-      type: "SingleChildScrollView", key: "cuerpo-" + tab,
+      type: "SingleChildScrollView", key: "cuerpo-" + (view?.key || tab),
       children: [
         { type: "Stack", fill: true, children: [stage, ...header] },
         { type: "Column", fill: true, gap: 24, padding: { start: side, end: side, top: 16, bottom: 48 }, children: below },
+        ...(view?.popups || []),
       ],
     },
   };
@@ -715,7 +750,7 @@ async function fullPage(tab) {
     const first = FIRST_ROWS.map((id) => all.find((row) => row.id === id)).filter(Boolean);
     rows = [...first, ...all.filter((row) => !first.includes(row))].map((row) => ({ ...row, title: ROW_TITLES[row.id] || row.title }));
   }
-  rows = withItems(rows.map((row) => ({ ...row, items: row.items.filter((i) => i.backdrop || i.poster).slice(0, tab === "calendario" ? DAY_CARDS : ROW_CARDS) })));
+  rows = withItems(rows.map((row) => ({ ...row, items: row.items.filter((i) => i.backdrop || i.poster).slice(0, tab === "calendario" ? DAY_CARDS : isTop(row) ? TOP_SPARE : ROW_CARDS) })));
   await lookUp(rows.flatMap((row) => row.items).filter((i) => !i.overview).map((i) => i.ref));
   page.full = rows.map((row) => ({ ...row, items: row.items.map((item) => fillItem(item, looked.get(item.ref))) }));
   return page.full;
@@ -738,8 +773,8 @@ function cardNote(item) {
 
 // Lo que se ve arriba mientras la tarjeta tiene el foco. El texto va siempre: si falta, Kino deja el anterior.
 function focusOf({ ref, kind, id, title, adult, ...item }) {
-  const facts = [item.year, ...genresOf(item), item.runtimeMinutes && item.runtimeMinutes + " min", ...(item.badges || []).filter((b) => !isChapter(b))];
-  const lines = [facts.filter(Boolean).join(" · "), item.overview && shorten(item.overview, 160)].filter(Boolean);
+  const facts = item.facts || [item.year, ...genresOf(item), item.runtimeMinutes && item.runtimeMinutes + " min", ...(item.badges || []).filter((b) => !isChapter(b))];
+  const lines = [facts.filter(Boolean).join(" · "), !item.brief && item.overview && shorten(item.overview, 160)].filter(Boolean);
   return {
     backdrop: item.backdrop?.replace("/w780/", "/w1280/") || item.poster,
     title: title.slice(0, 200), subtitle: lines.join("\n").slice(0, 300) || "Doramasia", ref, kind, id, adult,
@@ -748,7 +783,11 @@ function focusOf({ ref, kind, id, title, adult, ...item }) {
 
 const openTitle = ({ ref, kind, id, title, adult }) => ({ go: { title: { ref, kind, id, title, ...(adult ? { adult } : {}) } } });
 // La ficha de Kino presenta un titulo sin estrenar como un error: se explica antes de abrirla.
-const pressCard = (item) => (isSoon(item) ? { event: "soon", arg: item.ref } : openTitle(item));
+// En la TV se anota la tarjeta abierta: al volver, Kino pondria el foco en la primera.
+function pressCard(item, key) {
+  if (isSoon(item)) return { event: "soon", arg: item.ref };
+  return key ? { event: "abrir", arg: JSON.stringify({ key, ...openTitle(item) }) } : openTitle(item);
+}
 
 async function soonAnswer(tab, ref) {
   const item = (await fullPage(tab)).flatMap((row) => row.items).find((i) => i.ref === ref && isSoon(i));
@@ -766,15 +805,16 @@ async function soonAnswer(tab, ref) {
   };
 }
 
-function wideCard(item, key, tv) {
+// `lines`: renglones para el nombre.
+function wideCard(item, key, tv, lines = 1) {
   const note = item.note || cardNote(item);
   const bar = item.fraction > 0;
   return {
-    type: "Stack", key, width: 200, borderRadius: "medium", onTap: pressCard(item), ...(tv ? { focusData: focusOf(item) } : {}),
+    type: "Stack", key, width: 200, borderRadius: "medium", onTap: pressCard(item, tv && key), ...(tv ? { focusData: focusOf(item) } : {}),
     children: [
       { type: "Image", url: item.backdrop || item.poster, alt: item.title, width: 200, aspect: "16:9", fit: "cover", focus: item.backdrop ? "center" : "top" },
-      { type: "Image", url: SHADE_BOTTOM, fit: "cover", positioned: { left: 0, right: 0, bottom: 0, height: bar ? 88 : 76 } },
-      { type: "Text", text: item.title, style: "label", bold: true, maxLines: 1, positioned: { left: 10, right: 10, bottom: (note ? 27 : 8) + (bar ? 9 : 0) } },
+      { type: "Image", url: SHADE_BOTTOM, fit: "cover", positioned: { left: 0, right: 0, bottom: 0, height: (bar ? 88 : 76) + (lines - 1) * 20 } },
+      { type: "Text", text: item.title, style: "label", bold: true, maxLines: lines, positioned: { left: 10, right: 10, bottom: (note ? 27 : 8) + (bar ? 9 : 0) } },
       ...(note ? [{ type: "Text", text: note, style: "caption", maxLines: 1, positioned: { left: 10, right: 10, bottom: bar ? 16 : 7 } }] : []),
       ...(bar ? [{ type: "LinearProgressIndicator", value: item.fraction, positioned: { left: 10, right: 10, bottom: 8 } }] : []),
     ],
@@ -788,7 +828,7 @@ function topCard(item, key, index, tv) {
   const ten = index === 9;
   const number = ten ? 126 : 80;
   return {
-    type: "Stack", key, width: ten ? 200 : 160, height: tv ? 160 : 200, onTap: pressCard(item), ...(tv ? { focusData: focusOf(item) } : {}),
+    type: "Stack", key, width: ten ? 200 : 160, height: tv ? 160 : 200, onTap: pressCard(item, tv && key), ...(tv ? { focusData: focusOf(item) } : {}),
     children: [
       { type: "Image", url: TOP_NUMBERS[index], alt: String(index + 1), fit: "contain", aspect: `${number}:118`, positioned: { left: 0, top: 38, width: number } },
       { type: "Image", url: item.poster || item.backdrop, alt: item.title, fit: "cover", aspect: "2:3", borderRadius: "medium", positioned: { right: 0, top: 0, width: 104 } },
@@ -797,8 +837,8 @@ function topCard(item, key, index, tv) {
   };
 }
 
-const moreCard = (ref, title, key) => ({
-  type: "Stack", key, width: 200, borderRadius: "medium", color: "surface", onTap: { go: { browse: { ref, title } } },
+const moreCard = (onTap, key) => ({
+  type: "Stack", key, width: 200, borderRadius: "medium", color: "surface", onTap,
   children: [
     { type: "Image", url: SHADE_BOTTOM, width: 200, aspect: "16:9", fit: "cover" },
     { type: "Text", text: "Ver más", style: "label", bold: true, textAlign: "center", positioned: { left: 10, right: 10, top: 44 } },
@@ -809,35 +849,566 @@ const cardKey = (tab, row, item) => `${tab}-${row.id}-${item.id}`;
 
 function cardRow(tab, row, tv) {
   const side = tv ? 48 : 16;
-  const cards = row.id === "tendencias"
+  const cards = isTop(row)
     ? row.items.map((item, i) => topCard(item, cardKey(tab, row, item), i, tv))
     : row.items.map((item) => wideCard(item, cardKey(tab, row, item), tv));
-  if (row.ref) cards.push(moreCard(row.ref, row.title, `${tab}-${row.id}-mas`));
+  // "Ver mas" de un genero lo aplica como filtro; las demas filas abren la lista de Kino.
+  const slug = FILTERS[tab] && row.ref?.startsWith(tab + ":") ? row.ref.slice(tab.length + 1) : null;
+  if (row.ref) cards.push(moreCard(slug ? { event: "genero", arg: slug } : { go: { browse: { ref: row.ref, title: row.title } } }, `${tab}-${row.id}-mas`));
+  // En la TV, sin hueco bajo el titulo: al subir a una fila Kino deja 20 dp sobre la tarjeta, y con mas el titulo
+  // quedaba cortado y la siguiente tecla de subir solo terminaba de desplazar.
   return {
-    type: "Column", fill: true, gap: 4,
+    type: "Column", fill: true, gap: tv ? 0 : 4,
     children: [
       { type: "Text", text: row.title, style: tv ? "label" : "h5", bold: true, margin: { start: side } },
-      { type: "SingleChildScrollView", key: `${tab}-${row.id}`, direction: "horizontal", children: [{ type: "Row", gap: 12, padding: { start: side, end: side, top: 4, bottom: 4 }, children: cards }] },
+      { type: "SingleChildScrollView", key: `${tab}-${row.id}`, direction: "horizontal", children: [{ type: "Row", gap: 12, padding: { start: side, end: side, top: tv ? 0 : 4, bottom: 4 }, children: cards }] },
     ],
   };
 }
 
-// En el celular las series de un dia se ven todas, sin deslizar de lado.
-function cardGrid(tab, row) {
+// Todas a la vista, sin deslizar de lado: las series de un dia y los resultados de un filtro.
+function cardGrid(tab, row, { tv = false, lines = 1 } = {}) {
+  const side = tv ? 48 : 16;
   const cards = row.items.map((item) => {
-    const { width, ...card } = wideCard(item, cardKey(tab, row, item), false);
+    const { width, ...card } = wideCard(item, cardKey(tab, row, item), tv, lines);
     const [{ width: photoWidth, ...photo }, ...rest] = card.children;
     return { ...card, fill: true, children: [{ ...photo, fill: true }, ...rest] };
   });
   return {
-    type: "Column", fill: true, gap: 8, padding: { start: 16, end: 16 },
+    type: "Column", fill: true, gap: 8, padding: { start: side, end: side },
     children: [
-      { type: "Text", text: row.title, style: "h5", bold: true },
-      { type: "GridView", key: `${tab}-${row.id}`, columns: { compact: 2, medium: 3, expanded: 4 }, gap: 12, children: cards },
+      ...(row.title ? [{ type: "Text", text: row.title, style: tv ? "label" : "h5", bold: true }] : []),
+      { type: "GridView", key: `${tab}-${row.id}`, columns: tv ? 4 : { compact: 2, medium: 3, expanded: 4 }, gap: 12, children: cards },
     ],
   };
 }
 
+// ---------- filtros ----------
+// Lo que ofrece cada seccion, segun su catalogo (2027-01-01): `main` lleva imagen y cantidad, `quick` va en la
+// franja y `old` son los años anteriores a 2000 con algun titulo.
+const FILTERS = {
+  peliculas: {
+    label: "Películas", one: "película", many: "películas", all: "todas las", which: "las películas que los cumplen todos", none: "Ninguna película cumple todo lo que elegiste.",
+    main: ["drama", "romance", "comedia", "accion", "thriller", "fantasia", "terror", "misterio"],
+    rest: ["crimen", "aventura", "ciencia-ficcion", "music", "history", "familia", "documental", "war", "animacion", "politica", "tv-movie", "western"],
+    quick: ["romance", "comedia", "accion", "terror", "drama", "thriller", "fantasia"],
+    countries: COUNTRIES, since: 2000, old: [1999, 1998, 1996, 1993, 1986, 1976, 1964, 1957],
+  },
+  doramas: {
+    label: "Doramas", one: "dorama", many: "doramas", all: "todos los", which: "los doramas que los cumplen todos", none: "Ningún dorama cumple todo lo que elegiste.",
+    main: ["drama", "romance", "comedia", "misterio", "fantasia", "crimen", "ciencia-ficcion", "accion"],
+    rest: ["thriller", "aventura", "familia", "history", "music", "politica", "animacion", "terror", "reality", "war", "documental"],
+    quick: ["romance", "comedia", "fantasia", "misterio", "accion", "drama", "crimen"],
+    countries: COUNTRIES, since: 2000, old: [1999],
+  },
+  variedades: {
+    label: "Variedades", one: "programa", many: "programas", all: "todos los", which: "los programas que los cumplen todos", none: "Ningún programa cumple todo lo que elegiste.",
+    main: ["reality", "music", "comedia", "drama", "aventura", "romance", "documental", "misterio"],
+    rest: ["accion", "familia", "thriller", "crimen", "ciencia-ficcion", "animacion"],
+    quick: ["reality", "music", "comedia", "drama", "aventura", "romance", "documental"],
+    countries: COUNTRIES.slice(0, 5), since: 2015, old: [],
+  },
+};
+const GENRE_IMAGES = {
+  drama: "/uLvs7YQqvuJdV01SovIsSKuTRPo.jpg", romance: "/2pN0sa8cIzopAFG28zvZSnm5sLI.jpg", comedia: "/hn7oqr6RVqr3u6dcGoPRPi4jj1m.jpg",
+  accion: "/fY3lD0jM5AoHJMunjGWqJ0hRteI.jpg", thriller: "/9K39idcJKYZNKCwMbsQCmOCJPzY.jpg", fantasia: "/zMrk2G3XsnfYKiIp1NEfdtvDyBH.jpg",
+  terror: "/ewJZb1YgHkEsWqXwotA4xt3nwVY.jpg", misterio: "/foc0hOprAdNpk1auscKqtipMtT5.jpg", crimen: "/z5v9pz0h5R2rzmk9HuboODMhzQp.jpg",
+  "ciencia-ficcion": "/ac9qFnVrUzhzMjEW2sAiyPDce8w.jpg", reality: "/jBSVXYrIRgKWtwRcDB9WXjh4ZHG.jpg", music: "/lHupHyCG7t4xcJKA60WRpzzYRkR.jpg",
+  aventura: "/9cWVvA1Z5i1q27hO3nwpDOHO7yD.jpg", documental: "/5rGsuTXGdFdytDwXSPUBcOiTasE.jpg",
+};
+const FILTER_EVENTS = ["genero", "elegir", "quitar", "limpiar", "orden", "mas", "panel", "ver", "decada", "atras"];
+
+// El filtro del estado: `picks` son pares ["g" | "c" | "y", valor] en el orden en que se eligieron.
+function filterOf(tab, state) {
+  if (!FILTERS[tab]) return null;
+  const { picks, sort, pages } = state.filter || {};
+  return { picks: Array.isArray(picks) ? picks : [], sort: sort || SORTS[0][0], pages: pages || 1 };
+}
+const picked = (filter, kind) => filter.picks.filter(([k]) => k === kind).map(([, value]) => value);
+const isPicked = (filter, kind, value) => filter.picks.some(([k, v]) => k === kind && v === value);
+const onlyGenre = ({ picks }) => picks.length === 1 && picks[0][0] === "g";
+const pickName = ([kind, value]) => (kind === "g" ? genreName(value) : kind === "c" ? COUNTRIES.find(([c]) => c === value)?.[1] : value) || value;
+// Varios generos a la vez; pais y año, uno solo: el nuevo sustituye al anterior.
+function togglePick(picks, kind, value) {
+  if (picks.some(([k, v]) => k === kind && v === value)) return picks.filter(([k, v]) => k !== kind || v !== value);
+  return [...picks.filter(([k]) => k === "g" || k !== kind), [kind, value]];
+}
+// El mismo ref sirve de consulta, de clave de la copia en memoria y de destino de "Ver más".
+const filterRef = (tab, filter) => [tab, picked(filter, "g").sort().join(","), picked(filter, "c")[0], picked(filter, "y")[0], filter.sort].map((part) => part || "").join(":");
+
+// Dos tandas: con 80 tarjetas de 5 nodos y el panel abierto todavia se cabe en los 600 de una pantalla.
+const RESULT_PAGE = 40;
+const RESULT_PAGES = 2;
+const found = new Map();
+async function findTitles(ref, pages) {
+  let kept = found.get(ref);
+  if (kept && Date.now() - kept.at >= PAGE_TTL) kept = null;
+  for (let page = (kept?.pages || 0) + 1; page <= Math.min(pages, RESULT_PAGES) && (page === 1 || kept.more); page++) {
+    const next = await listPage(ref, page, undefined, RESULT_PAGE, page === 1);
+    const items = new Map([...(kept?.items || []), ...next.items].filter((i) => i.backdrop || i.poster).map((i) => [i.id, i]));
+    kept = { items: [...items.values()], more: next.more, pages: page, at: kept?.at || Date.now(), count: kept?.count ?? next.count, adults: kept?.adults ?? next.adults };
+    found.set(ref, kept);
+  }
+  return kept;
+}
+// Lo que se puede ver de un resultado. Con la lista entera se cuentan los titulos: el sitio incluye en su
+// cantidad series anunciadas que aun no tienen capitulos.
+function shown(result, unlocked) {
+  const items = allowed(result.items, unlocked);
+  const total = result.more ? Math.max(items.length, result.count - (unlocked === true ? 0 : result.adults)) : items.length;
+  return { items, total, more: result.more && total > items.length };
+}
+
+// Cuantos titulos tiene cada genero con imagen. Solo adorna el panel: si falla, sale sin cantidades.
+const counts = new Map();
+async function countGenres(tab) {
+  if (counts.has(tab)) return;
+  const query = tab === "peliculas" ? "paginationMovie" : "paginationDorama";
+  const base = "commingSoon: false" + (tab === "peliculas" ? "" : `, isTVShow: ${tab === "variedades"}`);
+  const one = (key, slug, more = "") => ` ${key}: ${query}(page: 1, limit: 1, filter: { ${base}, genreSlugs: ["${slug}"]${more} }) { count }`;
+  try {
+    const { main } = FILTERS[tab];
+    const data = await api("query {" + main.map((slug, i) => one("n" + i, slug) + one("a" + i, slug, ', labelSlugs: ["18"]')).join("") + " }", undefined, 4000);
+    counts.set(tab, new Map(main.map((slug, i) => [slug, { count: data["n" + i].count, adults: data["a" + i].count }])));
+  } catch (e) {
+    log("cantidades:", e.code || "", e.message);
+  }
+}
+
+const howMany = (tab, n) => `${n} ${n === 1 ? FILTERS[tab].one : FILTERS[tab].many}`;
+
+// Las decadas empiezan en el año actual del aparato.
+function decadesOf({ since, old }) {
+  const now = new Date().getFullYear();
+  const decades = [];
+  for (let from = now - (now % 10); from + 9 >= since; from -= 10) {
+    const [first, last] = [Math.max(from, since), Math.min(from + 9, now)];
+    decades.push([first === last ? String(first) : `${first}-${String(last).slice(2)}`, Array.from({ length: last - first + 1 }, (_, i) => String(last - i))]);
+  }
+  return old.length ? [...decades, ["Antes", old.map(String)]] : decades;
+}
+
+// Boton plano de la franja y del panel.
+function chip(key, label, onTap, { active, tv, icon, end, ...style } = {}) {
+  return {
+    type: "Row", key, height: tv ? 48 : 40, padding: { start: 12, end: 12 }, gap: 8, borderRadius: "medium", crossAxisAlignment: "center", mainAxisAlignment: "center",
+    background: active ? "primary" : "surface", onTap, ...style,
+    children: [...(icon ? [{ type: "Icon", name: icon }] : []), { type: "Text", text: label, style: "label", bold: active || undefined, maxLines: 1 }, ...(end ? [{ type: "Icon", name: end }] : [])],
+  };
+}
+const sideScroll = (key, children, side) => ({ type: "SingleChildScrollView", key, direction: "horizontal", children: [{ type: "Row", gap: 8, padding: { start: side, end: side, top: 4, bottom: 4 }, children }] });
+
+// La franja con "Filtrar" y los generos rapidos o, con varios filtros, cada uno con su aspa.
+function filterBar(tab, filter, { tv, lead }) {
+  const { quick } = FILTERS[tab];
+  const { picks } = filter;
+  const several = picks.length > 0 && !onlyGenre(filter);
+  // En la TV el titulo de arriba sigue al foco: la franja enseña el primero de la lista.
+  const focus = tv && lead ? { focusData: focusOf(lead) } : {};
+  // Con resultados, en la TV el orden ocupa la derecha y caben cinco. El elegido siempre se ve.
+  const fits = tv && picks.length ? quick.slice(0, 5) : quick;
+  const genres = onlyGenre(filter) && !fits.includes(picks[0][1]) ? [picks[0][1], ...fits].slice(0, fits.length + Number(!tv)) : fits;
+  const chips = [
+    chip("filtrar", several ? (tv ? `Filtrar · ${picks.length}` : String(picks.length)) : "Filtrar", { event: "panel" }, { active: several, tv, icon: "tune", ...(tv && !picks.length ? { autofocus: true } : {}), ...focus }),
+    ...(several
+      ? [
+        ...picks.map(([k, v]) => chip(`quitar-${k}-${v}`, pickName([k, v]), { event: "quitar", arg: `${k}:${v}` }, { tv, end: "close", ...focus })),
+        ...(tv ? [chip("quitar-todos", "Quitar todos", { event: "limpiar" }, { tv, ...focus })] : []),
+      ]
+      : genres.map((slug) => chip("genero-" + slug, genreName(slug), { event: "genero", arg: slug }, { active: isPicked(filter, "g", slug), tv, ...focus }))),
+  ];
+  const strip = sideScroll("franja", chips, tv ? 48 : 16);
+  if (!tv) return { picker: [strip] };
+  // Sin desplazamiento: dentro de uno, la tecla de subir se salta la franja y va a "Ver ahora".
+  if (!picks.length) return { strip: { type: "Row", gap: 8, padding: { start: 48, end: 48, top: 4, bottom: 4 }, children: chips } };
+  const left = several ? { ...strip, flex: 1 } : { type: "Row", flex: 1, gap: 8, padding: { start: 48, top: 4, bottom: 4 }, children: chips };
+  return { strip: { type: "Row", gap: 8, crossAxisAlignment: "center", children: [left, { type: "Row", padding: { end: 48 }, children: [sortChip(filter, true, focus)] }] } };
+}
+
+const sortChip = (filter, tv, more) => chip("orden", SORTS.find(([id]) => id === filter.sort)[1], { ui: [{ open: "ordenar" }] }, { tv, end: "expand_more", ...more });
+// Anclado al boton, en la TV ocupa todo el ancho y no recibe el foco.
+const sortMenu = (filter, tv) => ({
+  type: "popup", kind: "menu", key: "ordenar", title: "Ordenar por", ...(tv ? {} : { anchor: "orden" }),
+  items: SORTS.map(([id, label]) => ({ label, ...(id === filter.sort ? { icon: "check" } : {}), onTap: "orden", arg: id })),
+});
+
+// ---------- panel de filtros ----------
+function genreTile(tab, slug, filter, { tv, unlocked, first }) {
+  const on = isPicked(filter, "g", slug);
+  const total = filter.picks.length ? null : counts.get(tab)?.get(slug);
+  const side = { left: 12, right: 40 };
+  return {
+    type: "Stack", key: "elegir-g-" + slug, height: tv ? 80 : 64, fill: true, borderRadius: "medium", color: "surface", onTap: { event: "elegir", arg: "g:" + slug }, ...(first ? { autofocus: true } : {}),
+    ...(on ? { border: { width: 3, color: "primary" } } : {}),
+    children: [
+      { type: "Image", url: image(GENRE_IMAGES[slug], "w300"), alt: "", fit: "cover", focus: "top", positioned: { top: 0, left: 0, right: 0, bottom: 0 } },
+      { type: "Image", url: SHADE_BOTTOM, alt: "", fit: "cover", positioned: { top: 0, left: 0, right: 0, bottom: 0 } },
+      { type: "Text", text: genreName(slug), style: "label", bold: true, maxLines: 1, positioned: { ...side, bottom: total ? 24 : 8 } },
+      ...(total ? [{ type: "Text", text: howMany(tab, total.count - (unlocked === true ? 0 : total.adults)), style: "caption", maxLines: 1, positioned: { ...side, bottom: 6 } }] : []),
+      ...(on ? [{ type: "Icon", name: "check", color: "primary", positioned: { top: 8, right: 8 } }] : []),
+    ],
+  };
+}
+
+// Las piezas del panel, iguales en el celular y en la TV: cada uno las coloca a su manera.
+function panelParts(tab, filter, state, { tv, unlocked, result }) {
+  const set = FILTERS[tab];
+  const option = (kind, value, label, style) => chip(`elegir-${kind}-${value}`, label, { event: "elegir", arg: `${kind}:${value}` }, { active: isPicked(filter, kind, value), height: 40, padding: 4, ...style });
+  const decades = decadesOf(set);
+  const year = picked(filter, "y")[0];
+  const chosen = decades[state.decade] ? state.decade : Math.max(0, decades.findIndex(([, years]) => years.includes(year)));
+  const seen = result && shown(result, unlocked);
+  const empty = Boolean(seen && !seen.items.length && !seen.more);
+  return {
+    hint: empty ? set.none : `Con varios géneros, verás ${set.which}.`,
+    tiles: { type: "GridView", key: "panel-generos", columns: tv ? 4 : 2, gap: 8, children: set.main.map((slug, i) => genreTile(tab, slug, filter, { tv, unlocked, first: !i })) },
+    rest: { type: "GridView", key: "panel-mas", columns: tv ? 6 : 3, gap: 8, children: set.rest.map((slug) => option("g", slug, genreName(slug), { fill: true })) },
+    countries: set.countries.map(([id, label]) => option("c", id, label, tv ? { flex: 1, padding: 0 } : { width: 96 })),
+    decades: decades.map(([label], i) => ({
+      type: "Column", key: "decada-" + i, padding: { start: 8, end: 8, top: 4, bottom: 4 }, onTap: { event: "decada", arg: String(i) }, borderRadius: "small",
+      children: [{ type: "Text", text: label, style: "label", bold: i === chosen || undefined, ...(i === chosen ? { color: "primary" } : { opacity: 0.75 }) }],
+    })),
+    years: decades[chosen][1].map((y) => option("y", y, y, { width: 64 })),
+    // Lo que hace el boton principal: ver los resultados o deshacer lo ultimo si no hay ninguno.
+    done: !filter.picks.length ? `Ver ${set.all} ${set.many}` : empty ? `Quitar «${pickName(filter.picks.at(-1))}»` : seen ? "Ver " + howMany(tab, seen.total) : "Ver " + set.many,
+    empty,
+  };
+}
+
+// El panel ocupa la pantalla: la hoja de Kino no admite un boton fijo y en la TV es un cajon lateral. "Atrás" lo
+// cierra y conserva lo elegido.
+const panelDone = (p) => ({ type: "ElevatedButton", key: "ver", labelText: p.done, onPressed: p.empty ? { event: "quitar", arg: "" } : "ver" });
+const panelHeading = (label) => ({ type: "Text", text: label, style: "label", bold: true, opacity: 0.75 });
+
+function phonePanel(tab, filter, p) {
+  const inset = (node) => ({ type: "Column", fill: true, padding: { start: 16, end: 16 }, children: [node] });
+  return {
+    type: "Scaffold", onBack: "atras",
+    appBar: {
+      type: "AppBar", mergeWithKinoBar: true, dense: true, divider: false,
+      leading: { type: "IconButton", icon: "close", labelText: "Cerrar filtros", onPressed: "ver" },
+      title: "Filtrar " + FILTERS[tab].many,
+      actions: filter.picks.length ? [{ type: "IconButton", key: "limpiar", icon: "delete", labelText: "Limpiar filtros", onPressed: "limpiar" }] : [],
+    },
+    body: {
+      type: "Column", fill: true,
+      children: [
+        {
+          type: "SingleChildScrollView", key: "panel", flex: 1, gap: 12, padding: { bottom: 16 },
+          children: [
+            inset({ type: "Text", text: p.hint, style: "caption" }),
+            inset(p.tiles),
+            inset(panelHeading("País")), sideScroll("panel-paises", p.countries, 16),
+            inset({ type: "Row", gap: 4, crossAxisAlignment: "center", children: [{ ...panelHeading("Año"), flex: 1 }, ...p.decades] }),
+            sideScroll("panel-anios", p.years, 16),
+            inset(panelHeading("Más géneros")), inset(p.rest),
+          ],
+        },
+        { type: "Column", fill: true, padding: { start: 16, end: 16, top: 12, bottom: 16 }, children: [{ ...panelDone(p), fill: true }] },
+      ],
+    },
+  };
+}
+
+function tvPanel(tab, filter, p) {
+  return {
+    type: "Scaffold", immersive: true, onBack: "atras",
+    body: {
+      type: "SingleChildScrollView", key: "panel", padding: { start: 48, end: 48, top: 16, bottom: 8 }, gap: 8,
+      children: [
+        {
+          type: "Row", gap: 16, crossAxisAlignment: "center", padding: { end: 48 },
+          children: [
+            { type: "Column", flex: 1, gap: 0, children: [{ type: "Text", text: "Filtrar " + FILTERS[tab].many, style: "h3" }, { type: "Text", text: p.hint, style: "caption" }] },
+            { ...panelDone(p), width: 240 },
+          ],
+        },
+        p.tiles, p.rest,
+        panelHeading("País"), { type: "Row", gap: 8, children: p.countries },
+        { type: "Row", gap: 8, crossAxisAlignment: "center", children: [panelHeading("Año"), ...p.decades] },
+        {
+          type: "Row", gap: 8, children: [
+            ...p.years, { type: "Spacer", flex: 1 },
+            ...(filter.picks.length ? [chip("limpiar", "Limpiar", { event: "limpiar" }, { height: 40, width: 120 })] : []),
+          ],
+        },
+      ],
+    },
+  };
+}
+
+// ---------- resultados ----------
+// Los generos filtrados van primero en los datos del titulo. `brief`: en la TV arriba solo cabe esa linea.
+function resultItem(item, filter) {
+  const wanted = picked(filter, "g").map(genreName);
+  const genres = [...(item.genres || [])].sort((a, b) => wanted.includes(b) - wanted.includes(a)).slice(0, 2);
+  const facts = [item.year, ...genres, item.runtimeMinutes && item.runtimeMinutes + " min", ...(item.badges || [])].filter(Boolean);
+  return { ...item, facts, brief: true };
+}
+
+async function filterView(tab, filter, state, { tv, unlocked }) {
+  const ref = filterRef(tab, filter);
+  let result = null;
+  let missed = null;
+  if (filter.picks.length) {
+    try {
+      // Tras un fallo no se insiste en cada dibujo: lo repite la persona.
+      result = state.missed === ref ? found.get(ref) : await findTitles(ref, filter.pages);
+    } catch (e) {
+      missed = noticeText(e);
+    }
+  }
+  if (state.panel) {
+    const parts = panelParts(tab, filter, state, { tv, unlocked, result });
+    return { panel: (tv ? tvPanel : phonePanel)(tab, filter, parts) };
+  }
+  const { items, total, more } = result ? shown(result, unlocked) : { items: [] };
+  const list = items.map((item) => resultItem(item, filter));
+  const side = tv ? 48 : 16;
+  const last = filter.picks.at(-1);
+  const title = `${FILTERS[tab].label} · ${filter.picks.map(pickName).join(" · ")}`;
+  const nodes = [];
+  if (!result) nodes.push({ type: "Column", fill: true, gap: 12, padding: { start: side, end: side }, children: failedNodes(missed || "Revisa tu conexión y vuelve a intentarlo.") });
+  else if (!list.length && !more) {
+    nodes.push({
+      type: "Column", fill: true, gap: 12, padding: { start: side, end: side }, crossAxisAlignment: "center",
+      children: [
+        { type: "emptyState", icon: "filter_list", title: `No hay ${FILTERS[tab].many} con estos filtros`, text: FILTERS[tab].none },
+        {
+          type: "Row", gap: 8, children: [
+            chip("quitar-ultimo", `Quitar «${pickName(last)}»`, { event: "quitar", arg: "" }, { active: true, tv, autofocus: true }),
+            ...(filter.picks.length > 1 ? [chip("quitar-vacio", "Quitar todos", { event: "limpiar" }, { tv })] : []),
+          ],
+        },
+      ],
+    });
+  } else {
+    const count = { type: "Text", text: howMany(tab, total), style: tv ? "label" : "h5", bold: true };
+    nodes.push(tv ? { ...count, margin: { start: side } } : { type: "Row", crossAxisAlignment: "center", padding: { start: side, end: side }, children: [{ ...count, flex: 1 }, sortChip(filter, false)] });
+    const grid = cardGrid(tab, { id: "resultado", items: list }, { tv, lines: 2 });
+    // Al cerrar el panel el foco se queda sin sitio: va al primer resultado.
+    if (tv && list.length) grid.children.at(-1).children[0].autofocus = true;
+    nodes.push(grid);
+    if (more) {
+      const onPressed = result.pages < RESULT_PAGES ? { event: "mas" } : { go: { browse: { ref, title } } };
+      nodes.push({ type: "Button", variant: "secondary", key: "ver-mas", labelText: "Ver más", onPressed, alignSelf: "center" });
+    }
+  }
+  const bar = filterBar(tab, filter, { tv, lead: list[0] });
+  return {
+    cards: true, stars: [], nodes, first: list[0], compact: true, key: `${tab}-${ref.replace(/[:,]+/g, "-")}${tv && filter.pages > 1 ? "-" + filter.pages : ""}`, back: "atras",
+    ...bar, popups: result && list.length ? [sortMenu(filter, tv)] : [],
+  };
+}
+
+// El foco lo pone `autofocus` en cada pantalla: si la respuesta pide otro, Kino vuelve a el al regresar de una ficha.
+async function filterAnswer({ name, arg, state, tv, unlocked }) {
+  const tab = tabOf(state.tab);
+  const now = filterOf(tab, state);
+  if (!now) return null;
+  const [kind, value] = String(arg || "").split(":");
+  if (name === "decada") return { state: { decade: Number(arg) } };
+  if (name === "panel") {
+    if (!now.picks.length) await countGenres(tab);
+    return { state: { panel: true, decade: null } };
+  }
+  if (name === "ver" || (name === "atras" && state.panel)) return { state: { panel: null } };
+  if (name === "mas") {
+    const ref = filterRef(tab, now);
+    try {
+      const before = shown(await findTitles(ref, now.pages), unlocked).items.length;
+      const next = shown(await findTitles(ref, now.pages + 1), unlocked).items[before];
+      return { state: { filter: { ...now, pages: now.pages + 1 }, opened: tv && next ? cardKey(tab, { id: "resultado" }, next) : null } };
+    } catch (e) {
+      return { toast: noticeText(e) };
+    }
+  }
+
+  let { picks, sort } = now;
+  if (name === "genero" && parseList(`${tab}:${arg}`)) picks = onlyGenre(now) && isPicked(now, "g", arg) ? [] : [["g", arg]];
+  else if (name === "elegir" && ["g", "c", "y"].includes(kind) && value) picks = togglePick(picks, kind, value);
+  else if (name === "quitar") picks = kind ? picks.filter(([k, v]) => k !== kind || v !== value) : picks.slice(0, -1);
+  else if (name === "limpiar" || name === "atras") picks = [];
+  else if (name === "orden" && SORTS.some(([id]) => id === arg)) sort = arg;
+  if (!picks.length) {
+    // El panel vuelve a mostrar las cantidades.
+    if (state.panel) await countGenres(tab);
+    return { state: { filter: null, missed: null } };
+  }
+  const filter = { picks, sort, pages: 1 };
+  const ref = filterRef(tab, filter);
+  try {
+    await findTitles(ref, 1);
+    return { state: { filter, missed: null } };
+  } catch (e) {
+    return { state: { filter, missed: ref }, toast: noticeText(e) };
+  }
+}
+
+// ---------- vista del calendario ----------
+const TUNING_KEY = "calendario";
+const TUNING = { mine: false, daily: true, list: false };
+function readTuning() {
+  try {
+    return { ...TUNING, ...JSON.parse(kino.storage.get(TUNING_KEY)) };
+  } catch { return TUNING; /* copia ilegible: lo de siempre */ }
+}
+// `arg` es el ajuste y, si no viene de un interruptor, su valor: "mine" o "mine:0".
+function tuneCalendar(arg, value, state) {
+  const [name, fixed] = String(arg).split(":");
+  if (!(name in TUNING)) return null;
+  const on = fixed === undefined ? value === true : fixed === "1";
+  try {
+    kino.storage.set(TUNING_KEY, JSON.stringify({ ...readTuning(), [name]: on }));
+  } catch (e) {
+    return { toast: noticeText(e) };
+  }
+  return { state: { tuned: Date.now(), inputs: { ...state.inputs, ["ajuste-" + name]: on } } };
+}
+
+const PLURAL_DAYS = ["domingos", "lunes", "martes", "miércoles", "jueves", "viernes", "sábados"];
+const fromMonday = (day) => (day + 6) % 7;
+// "Sale los lunes y martes", "Sale de lunes a viernes", "Sale a diario".
+function whenOf({ days, daily } = { days: [] }) {
+  if (daily) return "Sale a diario";
+  const sorted = [...days].sort((a, b) => fromMonday(a) - fromMonday(b));
+  if (!sorted.length) return "Sin día fijo";
+  if (sorted.length === 7) return "Sale todos los días";
+  const last = sorted.at(-1);
+  if (sorted.length > 2 && fromMonday(last) - fromMonday(sorted[0]) === sorted.length - 1) return `Sale de ${WEEK[sorted[0]].toLowerCase()} a ${WEEK[last].toLowerCase()}`;
+  const names = sorted.map((d) => PLURAL_DAYS[d]);
+  return "Sale los " + (names.length > 1 ? names.slice(0, -1).join(", ") + " y " : "") + names.at(-1);
+}
+
+function dayCell({ day, date, mine, total, lead }, chosen, tv) {
+  const on = day === chosen;
+  const name = day === new Date().getDay() ? "Hoy" : WEEK[day].slice(0, 3);
+  // Kino pinta el texto segun el fondo; el punto necesita su propio color.
+  const mark = { type: "Stack", color: on ? "onPrimary" : "secondary", borderRadius: "full", children: [] };
+  const box = { type: "Stack", key: "dia-" + day, height: tv ? 48 : 64, borderRadius: "medium", background: on ? "primary" : "surface", onTap: { event: "dia", arg: String(day) } };
+  if (tv) {
+    const series = total === 1 ? "1 serie" : total + " series";
+    return {
+      ...box, width: 96,
+      ...(lead ? { focusData: { ...focusOf(lead), subtitle: `${[`${day === new Date().getDay() ? "Hoy, " : ""}${WEEK[day].toLowerCase()}`.replace(/^./, (c) => c.toUpperCase()), series].join(" · ")}\n${shorten(lead.overview || lead.facts.join(" · "), 160)}` } } : {}),
+      children: [
+        { type: "Text", text: `${name} ${date.getDate()}`, style: "label", bold: true, maxLines: 1, positioned: { left: 12, top: 4, right: 20 } },
+        { type: "Text", text: series, style: "caption", maxLines: 1, positioned: { left: 12, top: 25, right: 4 } },
+        ...(mine ? [{ ...mark, positioned: { right: 10, top: 10, width: 8, height: 8 } }] : []),
+      ],
+    };
+  }
+  return {
+    ...box, flex: 1,
+    children: [
+      { type: "Column", fill: true, crossAxisAlignment: "center", positioned: { left: 0, right: 0, top: 6 }, children: [{ type: "Text", text: name, style: "caption", maxLines: 1 }, { type: "Text", text: String(date.getDate()), style: "h5", bold: true, maxLines: 1 }] },
+      ...(mine ? [{ type: "Row", mainAxisAlignment: "center", positioned: { left: 0, right: 0, bottom: 5, height: 7 }, children: [{ type: "Stack", width: 16, height: 16, children: [{ ...mark, positioned: { left: 4, top: 0, width: 7, height: 7 } }] }] }] : []),
+    ],
+  };
+}
+
+// Una serie en la vista de lista, con las letras de sus dias. Las seguidas del mismo color van en un solo texto.
+function dayLine(item, key, chosen) {
+  const runs = [];
+  for (const day of [1, 2, 3, 4, 5, 6, 0]) {
+    const look = !item.days.includes(day) ? "off" : day === chosen ? "now" : "on";
+    const letter = "DLMXJVS"[day];
+    if (runs.at(-1)?.look === look) runs.at(-1).text += "  " + letter;
+    else runs.push({ look, text: letter });
+  }
+  return {
+    type: "Row", key, fill: true, gap: 12, crossAxisAlignment: "center", borderRadius: "medium", onTap: pressCard(item),
+    children: [
+      { type: "Image", url: item.backdrop || item.poster, alt: item.title, width: 120, aspect: "16:9", fit: "cover", borderRadius: "medium" },
+      {
+        type: "Column", flex: 1, gap: 4, children: [
+          { type: "Text", text: item.title, style: "label", bold: true, maxLines: 1 },
+          { type: "Text", text: item.note, style: "caption", maxLines: 1, opacity: 0.75 },
+          { type: "Row", gap: 8, children: runs.map(({ look, text: letters }) => ({ type: "Text", text: letters, style: "caption", ...(look === "off" ? { opacity: 0.5 } : { bold: true, ...(look === "now" ? { color: "primary" } : {}) }) })) },
+        ],
+      },
+    ],
+  };
+}
+
+function tuningPopup(tuning, tv) {
+  const options = [...(tv ? [] : [["list", "Ver como lista, con los días de cada serie"]]), ["mine", "Solo las mías"], ["daily", "Mostrar las que salen a diario"]];
+  return {
+    type: "popup", kind: tv ? "dialog" : "sheet", key: "ajustes", title: "Ajustar el calendario",
+    children: [{ type: "Column", fill: true, gap: 8, children: options.map(([name, label]) => ({ type: "Switch", key: "ajuste-" + name, labelText: label, value: tuning[name], onChanged: { event: "ajuste", arg: name } })) }],
+    ...(tv ? { buttons: [{ label: "Listo", variant: "primary" }] } : {}),
+  };
+}
+
+async function calendarView(rows, plans, day, tv) {
+  const tuning = readTuning();
+  // Sin permiso para ver lo que se sigue, el calendario sale igual.
+  const follows = await followedNow().catch((e) => {
+    log("calendario: sin series propias:", e.code || "", e.message);
+    return () => false;
+  });
+  const dressed = new Map();
+  const dress = (item) => {
+    if (!dressed.has(item.id)) {
+      const plan = plans?.get(item.id);
+      const mine = follows(item);
+      const note = item.badges?.find(isCount) || "Aún sin capítulos";
+      dressed.set(item.id, { ...item, mine, note, days: plan?.days || [], facts: [mine && "La sigues", whenOf(plan), item.genres?.[0], note].filter(Boolean) });
+    }
+    return dressed.get(item.id);
+  };
+  const itemsOf = (id) => {
+    const items = (rows.find((row) => row.id === id)?.items || []).map(dress).sort((a, b) => b.mine - a.mine);
+    return tuning.mine ? items.filter((i) => i.mine) : items;
+  };
+  const now = new Date();
+  const week = WEEK.map((_, i) => addDays(now, i)).map((date) => {
+    const items = itemsOf("dia-" + date.getDay());
+    return { day: date.getDay(), date, total: items.length, mine: items.some((i) => i.mine), lead: items[0] };
+  });
+  const today = itemsOf("dia-" + day);
+  const mine = today.filter((i) => i.mine);
+  const others = today.filter((i) => !i.mine);
+  const when = onDay(day);
+  const daily = tuning.daily ? itemsOf("diario") : [];
+  const loose = itemsOf("sin-dia");
+  const side = tv ? 48 : 16;
+
+  const big = [{ id: "mias", title: "Tuyas, " + when, items: mine }, { id: "otras", title: `${mine.length ? "También" : "Toca"} ${when}`, items: others }];
+  const small = [{ id: "diario", title: "A diario", items: daily }, { id: "sin-dia", title: "Sin día fijo", items: loose }];
+  const draw = (row) => {
+    if (tv) return cardRow("calendario", row, true);
+    if (!tuning.list) return cardGrid("calendario", row);
+    return {
+      type: "Column", fill: true, gap: 12, padding: { start: side, end: side },
+      children: [{ type: "Text", text: row.title, style: "h5", bold: true }, ...row.items.map((item) => dayLine(item, cardKey("calendario", row, item), day))],
+    };
+  };
+  const nothing = {
+    type: "Column", fill: true, gap: 8, padding: { start: side, end: side },
+    children: tuning.mine
+      ? [
+        { type: "Text", text: `Nada tuyo ${when}`, style: "h5", bold: true },
+        { type: "Text", text: "Los días con un punto tienen algo que sigues.", style: "p" },
+        chip("mostrar-todas", "Mostrar todas", { event: "ajuste", arg: "mine:0" }, { tv, alignSelf: "start" }),
+      ]
+      : [{ type: "Text", text: nothingOn(day), style: "p" }],
+  };
+  const nodes = [...(today.length ? withItems(big).map(draw) : [nothing]), ...withItems(small).map((row) => cardRow("calendario", row, tv))];
+  const tune = (onTv) => chip("ajustar", "Ajustar", { ui: [{ open: "ajustes" }] }, { tv: onTv, icon: "settings" });
+  const shared = { cards: true, nodes, popups: [tuningPopup(tuning, tv)], first: today[0] || daily[0] || loose[0] || week.find((d) => d.lead)?.lead };
+  const cells = week.map((d) => dayCell(d, day, tv));
+  if (tv) return { ...shared, stars: [], strip: { type: "Row", gap: 8, padding: { start: 48, end: 48, top: 4, bottom: 4 }, children: [...cells, { type: "Spacer", flex: 1 }, tune(true)] } };
+  const views = [["Todas", false], ["Solo las mías", true]].map(([label, on]) => chip("ver-" + (on ? "mias" : "todas"), label, { event: "ajuste", arg: "mine:" + Number(on) }, { active: tuning.mine === on }));
+  return {
+    ...shared,
+    stars: (today.length ? today : [...daily, ...loose]).slice(0, MAX_STARS),
+    picker: [{
+      type: "Column", fill: true, gap: 12, padding: { start: 16, end: 16 },
+      children: [{ type: "Row", fill: true, gap: 4, children: cells }, { type: "Row", fill: true, gap: 8, children: [...views, { type: "Spacer", flex: 1 }, tune(false)] }],
+    }],
+  };
+}
 // ---------- piezas para el Inicio y el widget del celular ----------
 // Kino corta `homeSection` a los 8 s: menos espera que en las pantallas propias.
 const PIECE_SITE_WAIT = 4500;
@@ -881,35 +1452,43 @@ export const widget = guarded(async () => {
 // ---------- portada de TV ----------
 // Al estilo de las apps de TV: el fondo, el titulo y el texto siguen a la tarjeta con el foco. Lo hace
 // Kino con `focusData` y `focusSlot`, sin llamar al plugin.
-function tvScreen(tab, page, failed, caps) {
-  const rows = page?.rows;
-  const first = rows?.length ? focusOf(rows[0].items[0]) : null;
+// `view.strip` es una franja (dias o generos) entre el texto y las filas; con `view.compact` el texto se encoge
+// y las filas suben, para ver dos completas.
+function tvScreen(tab, view, failed, caps) {
+  const lead = view?.first;
+  const first = lead ? focusOf(lead) : null;
+  const strip = !failed && view?.strip;
+  const compact = Boolean(strip && view.compact);
   const below = failed ? [{ type: "Column", fill: true, gap: 12, padding: { start: 48, end: 48 }, children: failedNodes(failed) }]
-    : rows ? [...page.picker, ...rows.map((row) => cardRow(tab, row, true))]
+    : view ? view.nodes
       : [{ type: "Row", gap: 12, padding: { start: 48, end: 48, top: 32 }, children: [1, 2, 3, 4].map(() => ({ type: "Skeleton", shape: "card", flex: 1 })) }];
+  const full = { top: 0, left: 0, right: 0, bottom: 0 };
   return {
     type: "Scaffold", immersive: true,
     ...(caps.includes("lifecycle") ? { lifecycle: { show: "show" } } : {}),
+    ...(view?.back ? { onBack: view.back } : {}),
     body: {
       type: "Column", fill: true,
       children: [{
         type: "Stack", fill: true, flex: 1, minHeight: 480,
         children: [
           ...(first ? [
-            { type: "Image", focusSlot: "backdrop", url: first.backdrop, alt: first.title, fit: "cover", focus: "top", positioned: { top: 0, left: 0, right: 0, bottom: 0 } },
-            { type: "Image", url: SHADE_TV, fit: "cover", positioned: { top: 0, left: 0, right: 0, bottom: 0 } },
+            { type: "Image", focusSlot: "backdrop", url: first.backdrop, alt: first.title, fit: "cover", focus: "top", positioned: full },
+            { type: "Image", url: SHADE_TV, fit: "cover", positioned: full },
           ] : []),
-          // Las filas van antes que la cabecera: el primer foco es el primero del arbol.
+          // Las filas van antes que la cabecera: el primer foco es el primero del arbol. No pueden tocar la franja:
+          // Kino se la salta al subir.
           {
-            type: "SingleChildScrollView", key: "filas-" + tab, positioned: { left: 0, right: 0, bottom: 0, height: 222 },
+            type: "SingleChildScrollView", key: "filas-" + (view?.key || tab), positioned: { left: 0, right: 0, bottom: 0, ...(compact ? { top: 200 } : { height: strip ? 244 : 222 }) },
             gap: 16, padding: { bottom: 24 }, children: below,
           },
+          ...(strip ? [{ ...strip, positioned: { left: 0, right: 0, height: 56, ...(compact ? { top: 138 } : { bottom: 248 }) } }] : []),
           ...(first ? [{
-            type: "Column", gap: 8, mainAxisAlignment: "end", positioned: { top: 68, left: 48, width: 520, bottom: 234 },
+            type: "Column", gap: strip ? 4 : 8, mainAxisAlignment: compact ? "start" : "end", positioned: compact ? { top: 68, left: 48, right: 48, height: 68 } : { top: 68, left: 48, width: 540, bottom: strip ? 306 : 234 },
             children: [
-              { type: "Text", focusSlot: "title", text: first.title, style: "h2", maxLines: 2 },
-              { type: "Text", focusSlot: "subtitle", text: first.subtitle, style: "p", maxLines: 4 },
-              { type: "ElevatedButton", key: "ver-ahora", focusSlot: "play", icon: "play", labelText: "Ver ahora", onPressed: openTitle(first) },
+              { type: "Text", focusSlot: "title", text: first.title, style: compact ? "h3" : "h2", maxLines: strip ? 1 : 2 },
+              { type: "Text", focusSlot: "subtitle", text: first.subtitle, style: "p", maxLines: compact ? 1 : strip ? 3 : 4 },
+              ...(compact ? [] : [{ type: "ElevatedButton", key: "ver-ahora", focusSlot: "play", icon: "play", labelText: "Ver ahora", onPressed: openTitle(first) }]),
             ],
           }] : []),
           {
@@ -921,7 +1500,7 @@ function tvScreen(tab, page, failed, caps) {
             ],
           },
         ],
-      }],
+      }, ...(view?.popups || [])],
     },
   };
 }
@@ -1269,11 +1848,11 @@ function newsDialog(route) {
 
 // Kino no esconde los +18 en una pantalla propia: se quitan aqui mientras su codigo este bloqueado.
 const allowed = (items, unlocked) => (unlocked === true ? items : items.filter((i) => !isAdult(i)));
-const allowedRows = (rows, unlocked) => withItems(rows.map((row) => ({ ...row, items: allowed(row.items, unlocked) })));
+const allowedRows = (rows, unlocked) => withItems(topTen(rows.map((row) => ({ ...row, items: allowed(row.items, unlocked) }))));
 
-const fullRows = async (tab, unlocked, day) => {
+const fullRows = async (tab, unlocked) => {
   const [shelf, rows] = await Promise.all([tab === "inicio" ? shelfRow() : [], fullPage(tab)]);
-  return dayRows(tab, allowedRows([...shelf, ...rows], unlocked), day);
+  return allowedRows([...shelf, ...rows], unlocked);
 };
 const followsFocus = (device, caps) => device === "tv" && Boolean(caps?.includes("immersive") && caps.includes("focusDetails"));
 // Una TV sin detalle de foco conserva las filas de Kino.
@@ -1285,23 +1864,63 @@ function noticeText(e) {
   return notice.userMessage || NOTICES.rejected[1];
 }
 
+// La vista de una pestaña con tarjetas propias.
+async function cardView(tab, state, { tv, unlocked }) {
+  const filter = filterOf(tab, state);
+  if (filter?.picks.length || (filter && state.panel)) return filterView(tab, filter, state, { tv, unlocked });
+  const page = readyPage(tab)?.page || await loadPage(tab);
+  const rows = await fullRows(tab, unlocked);
+  if (tab === "calendario") return calendarView(rows, page.plans, dayOf(state), tv);
+  // En el celular los destacados ya pasan solos arriba: no se repiten en una fila.
+  const stars = allowed(page.stars, unlocked);
+  const nodes = rows.filter((row) => tv || row.id !== "destacados" || !stars.length).map((row) => cardRow(tab, row, tv));
+  return {
+    cards: true, stars, nodes, first: rows[0]?.items[0], picker: [],
+    ...(filter ? filterBar(tab, filter, { tv, lead: rows[0]?.items[0] }) : {}),
+  };
+}
+
+// Kino ignora el `focus` de la respuesta al volver de una ficha, pero respeta `autofocus`: se deja en la tarjeta abierta
+// y, tras "Ver más", en la primera nueva.
+function landOn(view, key) {
+  const nodes = [];
+  const walk = (node) => {
+    if (Array.isArray(node)) return node.forEach(walk);
+    if (!node || typeof node !== "object") return;
+    nodes.push(node);
+    Object.values(node).forEach(walk);
+  };
+  walk(view);
+  const card = key && nodes.find((node) => node.key === key && node.onTap);
+  if (!card) return view;
+  for (const node of nodes) delete node.autofocus;
+  card.autofocus = true;
+  return view;
+}
+
 export async function screen({ state, caps, device, insets, adultsUnlocked }) {
   const tab = tabOf(state.tab);
   // Kino pudo cerrar el motor con la pantalla abierta: entonces se carga otra vez.
   let { failed } = state;
   let page = null;
   const tv = followsFocus(device, caps);
-  const day = dayOf(state);
+  const cards = hasCards(device, caps);
   if (state.tab && !failed) {
     try {
-      page = readyPage(tab)?.page || await loadPage(tab);
-      const rows = hasCards(device, caps) ? await fullRows(tab, adultsUnlocked, day) : dayRows(tab, allowedRows(page.rows, adultsUnlocked), day);
-      page = { stars: allowed(page.stars, adultsUnlocked), rows, picker: tab === "calendario" ? dayPicker(day, rows, tv) : [] };
+      if (cards) page = await cardView(tab, state, { tv, unlocked: adultsUnlocked });
+      else {
+        const { stars, rows: all } = readyPage(tab)?.page || await loadPage(tab);
+        const day = dayOf(state);
+        const rows = dayRows(tab, allowedRows(all, adultsUnlocked), day);
+        const picker = tab === "calendario" ? dayPicker(day, rows) : [];
+        page = { stars: allowed(stars, adultsUnlocked), rows, picker, nodes: railsOf(tab, rows) };
+      }
     } catch (e) {
       failed = noticeText(e);
     }
   }
-  if (tv) return tvScreen(tab, page, failed, caps);
+  if (page?.panel) return page.panel;
+  if (tv) return landOn(tvScreen(tab, page, failed, caps), state.opened);
   if (caps?.includes("immersive")) return immersiveScreen(tab, page, failed, { device, insets, caps });
   return {
     type: "Scaffold",
@@ -1335,21 +1954,33 @@ async function answerEvent({ name, arg, value, state, device, caps, adultsUnlock
   // De vuelta del reproductor: se dibuja otra vez para poner al dia "Seguir viendo".
   if (name === "show") {
     history.at = 0;
-    return { state: { shown: Date.now() } };
+    // Las demas pestañas no cambian al volver.
+    return ["inicio", "calendario"].includes(tabOf(state.tab)) ? { state: { shown: Date.now() } } : null;
+  }
+  if (name === "abrir") {
+    const { key, go } = JSON.parse(arg);
+    return { state: { opened: key }, go };
   }
   if (name === "dia") return { state: { day: Number(arg) } };
+  if (name === "ajuste") return tuneCalendar(arg, value, state);
+  if (FILTER_EVENTS.includes(name) || (name === "retry" && state.filter)) {
+    const answer = await filterAnswer({ name, arg, state, tv: followsFocus(device, caps), unlocked: adultsUnlocked });
+    return answer?.state ? { ...answer, state: { opened: null, ...answer.state } } : answer;
+  }
   if (!["open", "tab", "retry"].includes(name)) return null;
   const tab = tabOf(name === "tab" ? value || arg : state.tab);
   try {
     await loadPage(tab);
-    const answer = { state: { tab, failed: null, day: null } };
+    const answer = { state: { tab, failed: null, day: null, filter: null, panel: null, missed: null, decade: null, opened: null } };
     if (!hasCards(device, caps)) return answer;
-    const [row] = await fullRows(tab, adultsUnlocked, dayOf({}));
+    const rows = await fullRows(tab, adultsUnlocked);
     if (device !== "tv") return answer;
+    if (tab === "calendario") return name === "tab" ? answer : { ...answer, focus: "dia-" + dayOf({}) };
+    const [row] = rows;
     // Al cambiar de pestaña el foco se queda en ella; al abrir va a la primera tarjeta.
     return name === "tab" || !row ? answer : { ...answer, focus: cardKey(tab, row, row.items[0]) };
   } catch (e) {
-    return { state: { tab, failed: noticeText(e) } };
+    return { state: { tab, failed: noticeText(e), filter: null, panel: null } };
   }
 }
 
@@ -1390,10 +2021,6 @@ export const categories = guarded(async () => {
 
 // ---------- browse ----------
 export const browse = guarded(async (ref, cursor) => {
-  const [section, genre] = ref.split(":");
-  if (!(section === "emision" || SECTIONS.some(([id]) => id === section)) || (genre && !GENRES.some(([g]) => g === genre))) {
-    throw failure("gone", "seccion desconocida: " + ref);
-  }
   const page = Number(cursor) || 1;
   const { items, more } = await listPage(ref, page);
   return { items, next: more ? String(page + 1) : undefined };
