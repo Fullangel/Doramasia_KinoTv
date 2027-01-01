@@ -671,7 +671,10 @@ async function openTab(tab, device, plugin) {
   plugin ||= await load();
   const app = { state: {}, plugin };
   app.press = async (name, arg, more) => {
-    const answer = await plugin.screenEvent({ name, arg, state: app.state, ...device, ...more });
+    // El temporizador solo trabaja si la persona lleva un momento sin pulsar.
+    const { now } = Date;
+    if (name === "adelantar") Date.now = () => now() + 3000;
+    const answer = await plugin.screenEvent({ name, arg, state: app.state, ...device, ...more }).finally(() => { Date.now = now; });
     app.state = Object.fromEntries(Object.entries({ ...app.state, ...answer?.state }).filter(([, v]) => v !== null));
     return answer;
   };
@@ -937,9 +940,9 @@ test("una pestaña pide todas sus filas en una sola peticion, y una fila sin dat
   assert.ok(!byKey(tree, "doramas-emision"));
 });
 
-test("al pulsar una pestaña cambian la raya y la barra de carga sin esperar al plugin", async () => {
-  fakeCatalog({ total: 30 });
+test("al pulsar una pestaña cambia la raya al momento, y la barra de carga solo sale si no esta lista", async () => {
   for (const device of [PHONE, TV]) {
+    fakeCatalog({ total: 30 });
     const app = await openTab("peliculas", device);
     const tree = await app.draw();
     assert.deepEqual(byKey(tree, "ir-doramas").onTap, { event: "tab", arg: "doramas", ui: [{ hide: "raya-peliculas" }, { show: "raya-doramas" }, { show: "cargando" }] });
@@ -972,7 +975,87 @@ test("la TV adelanta las demas pestañas de una en una y despues para", async ()
   const before = catalog.trips;
   for (const tab of ["peliculas", "variedades"]) await app.press("tab", tab);
   assert.equal(catalog.trips, before);
-  assert.equal((await (await openTab("doramas", PHONE)).draw()).every, undefined);
+  // Con todo listo no hay barra de carga que pueda dar un destello.
+  const tree = await app.draw();
+  for (const id of ["inicio", "doramas", "peliculas"]) assert.ok(!JSON.stringify(byKey(tree, "ir-" + id).onTap).includes("cargando"), id);
+});
+
+test("el celular tambien adelanta las demas pestañas", async () => {
+  const catalog = fakeCatalog({ total: 30 });
+  const app = await openTab("doramas", PHONE);
+  for (let i = 0; (await app.draw()).every && i < 20; i++) await app.press("adelantar");
+  const before = catalog.trips;
+  await app.press("tab", "peliculas");
+  assert.ok(byKey(await app.draw(), "peliculas-top"));
+  assert.equal(catalog.trips, before);
+});
+
+test("al volver a entrar se ve la copia vieja sin esperar a la red, y despues se pone al dia", async () => {
+  for (const device of [PHONE, TV]) {
+    const storage = new Map();
+    fakeCatalog({ total: 30, storage });
+    await openTab("doramas", device);
+    const kept = JSON.parse(storage.get("pestana:doramas"));
+    storage.set("pestana:doramas", JSON.stringify({ ...kept, at: kept.at - 60 * MINUTE }));
+    const catalog = fakeCatalog({ total: 2, storage });
+    const app = await openTab("doramas", device);
+    const old = await app.draw();
+    assert.equal(catalog.requests.length, 0);
+    assert.ok(byKey(old, "doramas-top-t5"));
+    for (let i = 0; (await app.draw()).every && i < 20; i++) await app.press("adelantar");
+    const fresh = await app.draw();
+    assert.ok(byKey(fresh, "doramas-top-t1") && !byKey(fresh, "doramas-top-t5"));
+  }
+});
+
+test("el Inicio guardado se abre sin red aunque sea viejo, y sin el sitio se sigue viendo", async (t) => {
+  freeze(t);
+  const { storage } = fakeKino({ site: goodSite, api: goodApi });
+  await (await load()).home();
+  age(storage, 24 * 60 * MINUTE);
+  const { requests } = fakeKino({ storage });
+  const plugin = await load();
+  const { state } = await plugin.screenEvent({ name: "open", state: {}, ...PHONE });
+  assert.ok(byKey(await plugin.screen({ state, ...PHONE }), "inicio-doramas"));
+  assert.equal(requests.length, 0);
+  for (let i = 0; i < 4; i++) {
+    t.mock.timers.tick(3000);
+    await plugin.screenEvent({ name: "adelantar", state, ...PHONE });
+  }
+  assert.ok(byKey(await plugin.screen({ state, ...PHONE }), "inicio-doramas"));
+});
+
+test("el `show` que Kino manda al abrir no dibuja otra vez; el de volver, si", async (t) => {
+  freeze(t);
+  fakeKino({ site: goodSite, api: goodApi });
+  const plugin = await load();
+  const { state } = await plugin.screenEvent({ name: "open", state: {}, ...TV });
+  assert.equal(await plugin.screenEvent({ name: "show", state, ...TV }), null);
+  t.mock.timers.tick(5000);
+  assert.ok((await plugin.screenEvent({ name: "show", state, ...TV })).state.shown);
+});
+
+test("con una copia de hoy la portada de Kino no apura el tiempo", async () => {
+  const { storage } = fakeKino({ site: goodSite, api: goodApi });
+  await (await load()).home();
+  age(storage, 60 * MINUTE);
+  const { requests } = fakeKino({ storage });
+  assert.ok((await (await load()).home()).length);
+  assert.ok(requests.every((r) => r.timeoutMs <= 4500));
+});
+
+test("adelantar espera a que la persona deje de pulsar, para no retener la siguiente pulsacion", async (t) => {
+  freeze(t);
+  const { requests } = fakeCatalog({ total: 30 });
+  const plugin = await load();
+  const { state } = await plugin.screenEvent({ name: "tab", arg: "doramas", state: {}, ...TV });
+  const before = requests.length;
+  t.mock.timers.tick(2000);
+  assert.equal(await plugin.screenEvent({ name: "adelantar", state, ...TV }), null);
+  assert.equal(requests.length, before);
+  t.mock.timers.tick(1000);
+  await plugin.screenEvent({ name: "adelantar", state, ...TV });
+  assert.ok(requests.length > before);
 });
 
 test("si adelantar falla no se insiste, y la pestaña se pide al pulsarla", async () => {
