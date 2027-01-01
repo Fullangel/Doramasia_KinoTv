@@ -1,7 +1,7 @@
 {
   "id": "doramasia",
   "name": "Doramasia",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "apiVersion": 37,
   "entry": "plugin.js",
   "description": "Doramas, películas y variedades de Asia, tomados de doramasia.com, con portada propia, buscador y categorías por género. No pide cuenta. Plugin no oficial.",
@@ -75,6 +75,13 @@
       "label": "Avisar de capítulos nuevos",
       "hint": "En la campanita, de las series que ves o guardas en favoritos.",
       "default": true
+    },
+    {
+      "key": "avisoHoy",
+      "type": "toggle",
+      "label": "Avisar el día que toca capítulo",
+      "hint": "Un aviso al día en la campanita, con las series que ves o guardas en favoritos.",
+      "default": true
     }
   ],
   "jobs": [
@@ -92,6 +99,21 @@
         1440
       ],
       "enabledBy": "avisos"
+    },
+    {
+      "id": "hoy",
+      "label": {
+        "es": "Ver qué toca hoy",
+        "en": "Check what airs today"
+      },
+      "everyMin": 360,
+      "everyOptions": [
+        180,
+        360,
+        720,
+        1440
+      ],
+      "enabledBy": "avisoHoy"
     }
   ],
   "enhancements": {
@@ -154,6 +176,6 @@
   },
   "signature": {
     "authorKey": "b02f1b9abe04f2d9fd8e75a97044cf25e399cb5bb2c5ec4e875c6666e307a5a6",
-    "value": "0edae1809f93ed87b2bf7a57ae9769b096b3f135deba9f231de4f3cf377ca14814457ac6ea0e0a9271be803807161c367444820ca8773141e3439391fc03c901"
+    "value": "9fad8196a7139138d722534ca29e78efad56e3508391bf79b359722dce3894ec9497a7ee3c40b50d50061065381421ed4f2e6cc9fafd2b2caf873eff93e3c904"
   }
 }

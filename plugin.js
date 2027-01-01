@@ -434,7 +434,7 @@ export const home = guarded(async () => {
 });
 
 // ---------- seccion propia ----------
-const TABS = [{ id: "inicio", label: "Inicio" }, ...SECTIONS.map(([id, label]) => ({ id, label }))];
+const TABS = [{ id: "inicio", label: "Inicio" }, ...SECTIONS.map(([id, label]) => ({ id, label })), { id: "calendario", label: "Calendario" }];
 const TAB_GENRES = {
   doramas: ["romance", "comedia", "fantasia", "accion", "misterio", "thriller"],
   peliculas: ["romance", "comedia", "drama", "accion", "terror"],
@@ -446,8 +446,63 @@ function heroOf(item) {
   return { title: item.title, image: item.backdrop || item.poster, text: item.overview?.slice(0, 300) };
 }
 
+// ---------- calendario ----------
+const WEEK = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const addDays = (date, days) => new Date(date.getFullYear(), date.getMonth(), date.getDate() + days);
+// Dia del aparato, como "2026-12-31": se compara con las fechas del sitio, que no llevan hora.
+const dateKey = (date) => [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
+
+async function airingSeries(timeoutMs) {
+  const fields = DORAMA_FIELDS.replace("status emision", "status emision pause emision_days");
+  const series = [];
+  for (let page = 1; page <= 2; page++) {
+    const { list } = await api(`query($page: Int) { list: paginationDorama(page: $page, limit: 100, sort: _ID_DESC, filter: { emision: true }) { pageInfo { hasNextPage } items { ${fields} } } }`, { page }, timeoutMs);
+    series.push(...list.items);
+    if (!list.pageInfo.hasNextPage) break;
+  }
+  return series;
+}
+
+// Cuando toca una serie, o null si no se espera nada de ella. El sitio deja "en emision" series ya completas
+// y otras abandonadas: una por semana es lo mas lento que se emite, con ocho semanas de margen.
+function planOf(d, now) {
+  const item = itemOf(d);
+  const seasons = d.seasons || [];
+  const season = [...seasons].reverse().find((s) => s.emision);
+  const { number_of_episodes: total, number_of_episodes_online: online } = d;
+  if (!item || !season || season.pause || (total && online >= total)) return null;
+  // La fecha es la de la primera temporada: en las siguientes no dice nada.
+  const premiere = seasons.length === 1 ? text(d.first_air_date) : undefined;
+  const sinceWeeks = premiere ? (now - new Date(premiere)) / WEEK_MS : 0;
+  if (sinceWeeks > (online ? (total || 52) + 8 : 4)) return null;
+  const days = season.emision_days || [];
+  return {
+    item, premiere, serieId: d._id, season: season.season_number, daily: days.includes("A Diario"),
+    days: days.map((day) => WEEK.indexOf(day)).filter((n) => n >= 0),
+  };
+}
+
+async function calendarRows() {
+  const now = new Date();
+  const plans = (await airingSeries()).map((d) => planOf(d, now)).filter(Boolean);
+  // Una serie que se estrena mas adelante no toca todavia.
+  const itemsOn = (date, wanted) => plans.filter((p) => wanted(p) && (!p.premiere || p.premiere <= dateKey(date))).map((p) => p.item);
+  const week = WEEK.map((_, i) => addDays(now, i));
+  return [
+    ...week.map((date, i) => {
+      const day = date.getDay();
+      const name = WEEK[day].toLowerCase();
+      return { id: "dia-" + day, title: i > 1 ? WEEK[day] : `${i ? "Mañana" : "Hoy"}, ${name}`, items: itemsOn(date, (p) => !p.daily && p.days.includes(day)) };
+    }),
+    { id: "diario", title: "A diario", items: itemsOn(now, (p) => p.daily) },
+    { id: "sin-dia", title: "Sin día fijo", items: itemsOn(week[6], (p) => !p.daily && !p.days.length) },
+  ];
+}
+
 // Destacados y filas de una pestaña: los usan la seccion y la pantalla propia.
 async function tabPage(tab) {
+  if (tab === "calendario") return { stars: [], rows: filledRows(await calendarRows(), tab) };
   if (tab === "inicio") {
     const { rows, stars, soon } = await frontPage();
     return { stars, rows: withItems([...rows, { id: "proximos", title: "Próximos estrenos", items: soon }]) };
@@ -476,8 +531,14 @@ const MAX_STARS = 6;
 // Las filas no caben en el estado de la pantalla (64 KB): se guardan aqui y el estado solo dice cual ver.
 const pages = new Map();
 
-async function loadPage(tab) {
+// A medianoche el calendario ya no vale: "hoy" es otro dia.
+const readyPage = (tab) => {
   const kept = pages.get(tab);
+  return kept && (tab !== "calendario" || dateKey(new Date(kept.at)) === dateKey(new Date())) ? kept : undefined;
+};
+
+async function loadPage(tab) {
+  const kept = readyPage(tab);
   if (kept && Date.now() - kept.at < PAGE_TTL) return kept.page;
   const page = await tabPage(tab);
   pages.set(tab, { page, at: Date.now() });
@@ -515,10 +576,11 @@ const failedNodes = (failed) => [
 
 const railsOf = (tab, rows) => rows.map(({ id, title, ref, items }) => ({ type: "titleRail", key: `${tab}-${id}`, title, ref, items }));
 
-function pageNodes(tab, { stars, rows }) {
+function pageNodes(tab, { stars, rows, picker }) {
   const cards = stars.slice(0, MAX_STARS).map(starCard);
   return [
     ...(cards.length ? [{ type: "PageView", key: "destacados-" + tab, autoPlayMs: 7000, children: cards }] : []),
+    ...picker,
     ...railsOf(tab, rows),
   ];
 }
@@ -549,15 +611,30 @@ function coverPage(item) {
 }
 
 // El TabBar de Kino puede pintar su propio fondo; estas pestañas son solo texto.
-function tabLink({ id, label }, chosen) {
+function tabLink({ id, label }, chosen, event = "tab") {
   return {
-    type: "Column", key: "ir-" + id, gap: 4, padding: 8, onTap: { event: "tab", arg: id },
+    type: "Column", key: (event === "tab" ? "ir-" : event + "-") + id, gap: 4, padding: 8, onTap: { event, arg: id },
     children: [
       { type: "Text", text: label, style: "h5", opacity: id === chosen ? 1 : 0.75 },
       { type: "Stack", height: 16, width: 24, children: id === chosen ? [{ type: "Divider", color: "primary", positioned: { top: 0, left: 0, right: 0 } }] : [] },
     ],
   };
 }
+
+// Los siete dias desde hoy, y una frase si en el elegido no toca nada.
+function dayPicker(day, rows, tv) {
+  const side = tv ? 48 : 8;
+  const today = new Date().getDay();
+  const days = WEEK.map((_, i) => (today + i) % 7).map((n, i) => ({ id: String(n), label: i ? WEEK[n].slice(0, 3) : "Hoy" }));
+  return [
+    { type: "SingleChildScrollView", key: "dias", direction: "horizontal", children: [{ type: "Row", gap: 4, padding: { start: side, end: side }, children: days.map((d) => tabLink(d, String(day), "dia")) }] },
+    ...(rows.some((row) => row.id === "dia-" + day) ? []
+      : [{ type: "Text", text: `No hay capítulos previstos para ${day === today ? "hoy" : "el " + WEEK[day].toLowerCase()}.`, style: "p", margin: { start: tv ? 48 : 16 } }]),
+  ];
+}
+const dayOf = (state) => (state.day >= 0 && state.day <= 6 && state.day !== null ? Number(state.day) : new Date().getDay());
+// Del calendario solo se ve el dia elegido, con lo que no tiene un dia concreto debajo.
+const dayRows = (tab, rows, day) => (tab === "calendario" ? rows.filter((row) => !row.id.startsWith("dia-") || row.id === "dia-" + day) : rows);
 
 function immersiveScreen(tab, page, failed, { device, insets, caps }) {
   const tv = device === "tv";
@@ -573,11 +650,12 @@ function immersiveScreen(tab, page, failed, { device, insets, caps }) {
     ];
   const stars = page?.stars.slice(0, MAX_STARS) || [];
   let stage = { type: "SizedBox", height: 160, fill: true };
-  if (stars.length) stage = { type: "PageView", key: "destacados-" + tab, autoPlayMs: 7000, children: stars.map(coverPage) };
+  if (tab === "calendario") stage = { type: "SizedBox", height: 120, fill: true };
+  else if (stars.length) stage = { type: "PageView", key: "destacados-" + tab, autoPlayMs: 7000, children: stars.map(coverPage) };
   else if (!page && !failed) stage = { type: "Skeleton", shape: "block", height: STAGE_HEIGHT, fill: true };
   // En el celular los destacados ya pasan solos arriba: no se repiten en una fila.
-  const cards = !tv && page && !failed && page.rows.filter((row) => row.id !== "destacados" || !stars.length).map((row) => cardRow(tab, row, false));
-  const below = failed ? failedNodes(failed) : cards || (page ? railsOf(tab, page.rows) : SKELETON.slice(1));
+  const cards = !tv && page && !failed && page.rows.filter((row) => row.id !== "destacados" || !stars.length).map((row) => (tab === "calendario" ? cardGrid(tab, row) : cardRow(tab, row, false)));
+  const below = failed ? failedNodes(failed) : page ? [...page.picker, ...(cards || railsOf(tab, page.rows))] : SKELETON.slice(1);
   const side = cards ? 0 : 16;
   return {
     type: "Scaffold", immersive: true,
@@ -598,6 +676,7 @@ const FIRST_ROWS = ["destacados", "tendencias", "episodios", "proximos", "pelicu
 const ROW_TITLES = { tendencias: "Top 10 en tendencia", episodios: "Nuevos capítulos", peliculas: "Películas" };
 // Una pantalla admite 600 nodos y cada tarjeta usa 5 o 6.
 const ROW_CARDS = 10;
+const DAY_CARDS = 24; // el calendario dibuja tres filas como mucho
 
 // Fichas pedidas aparte, por ref. El servidor rechaza una consulta con 30 titulos; con 10 responde.
 const looked = new Map();
@@ -628,7 +707,7 @@ async function lookUp(refs, wait = CARDS_WAIT) {
 
 // Filas de una pestaña, con la sinopsis que la portada del sitio no trae.
 async function fullPage(tab) {
-  const page = pages.get(tab)?.page || await loadPage(tab);
+  const page = readyPage(tab)?.page || await loadPage(tab);
   if (page.full) return page.full;
   let rows = page.rows;
   if (tab === "inicio") {
@@ -636,7 +715,7 @@ async function fullPage(tab) {
     const first = FIRST_ROWS.map((id) => all.find((row) => row.id === id)).filter(Boolean);
     rows = [...first, ...all.filter((row) => !first.includes(row))].map((row) => ({ ...row, title: ROW_TITLES[row.id] || row.title }));
   }
-  rows = withItems(rows.map((row) => ({ ...row, items: row.items.filter((i) => i.backdrop || i.poster).slice(0, ROW_CARDS) })));
+  rows = withItems(rows.map((row) => ({ ...row, items: row.items.filter((i) => i.backdrop || i.poster).slice(0, tab === "calendario" ? DAY_CARDS : ROW_CARDS) })));
   await lookUp(rows.flatMap((row) => row.items).filter((i) => !i.overview).map((i) => i.ref));
   page.full = rows.map((row) => ({ ...row, items: row.items.map((item) => fillItem(item, looked.get(item.ref))) }));
   return page.full;
@@ -743,6 +822,22 @@ function cardRow(tab, row, tv) {
   };
 }
 
+// En el celular las series de un dia se ven todas, sin deslizar de lado.
+function cardGrid(tab, row) {
+  const cards = row.items.map((item) => {
+    const { width, ...card } = wideCard(item, cardKey(tab, row, item), false);
+    const [{ width: photoWidth, ...photo }, ...rest] = card.children;
+    return { ...card, fill: true, children: [{ ...photo, fill: true }, ...rest] };
+  });
+  return {
+    type: "Column", fill: true, gap: 8, padding: { start: 16, end: 16 },
+    children: [
+      { type: "Text", text: row.title, style: "h5", bold: true },
+      { type: "GridView", key: `${tab}-${row.id}`, columns: { compact: 2, medium: 3, expanded: 4 }, gap: 12, children: cards },
+    ],
+  };
+}
+
 // ---------- piezas para el Inicio y el widget del celular ----------
 // Kino corta `homeSection` a los 8 s: menos espera que en las pantallas propias.
 const PIECE_SITE_WAIT = 4500;
@@ -786,10 +881,11 @@ export const widget = guarded(async () => {
 // ---------- portada de TV ----------
 // Al estilo de las apps de TV: el fondo, el titulo y el texto siguen a la tarjeta con el foco. Lo hace
 // Kino con `focusData` y `focusSlot`, sin llamar al plugin.
-function tvScreen(tab, rows, failed, caps) {
+function tvScreen(tab, page, failed, caps) {
+  const rows = page?.rows;
   const first = rows?.length ? focusOf(rows[0].items[0]) : null;
   const below = failed ? [{ type: "Column", fill: true, gap: 12, padding: { start: 48, end: 48 }, children: failedNodes(failed) }]
-    : rows ? rows.map((row) => cardRow(tab, row, true))
+    : rows ? [...page.picker, ...rows.map((row) => cardRow(tab, row, true))]
       : [{ type: "Row", gap: 12, padding: { start: 48, end: 48, top: 32 }, children: [1, 2, 3, 4].map(() => ({ type: "Skeleton", shape: "card", flex: 1 })) }];
   return {
     type: "Scaffold", immersive: true,
@@ -1055,9 +1151,9 @@ async function savedSeries(before) {
 }
 
 export async function job({ id }) {
-  if (id !== "capitulos" || kinoTellsNews()) return;
   try {
-    await lookForNews();
+    if (id === "hoy") await remindToday();
+    else if (id === "capitulos" && !kinoTellsNews()) await lookForNews();
   } catch (e) {
     // Tres fallos seguidos harian que Kino pausara la tarea: con Doramasia caida se espera a la proxima vuelta.
     log("avisos:", e.code || "", e.message);
@@ -1104,6 +1200,61 @@ async function lookForNews() {
   log(`avisos: ${refs.length} series revisadas`);
 }
 
+// ---------- aviso de lo que toca hoy ----------
+// Un solo aviso al dia con todas las series que se siguen. Kino avisa de un capitulo cuando ya se puede ver, pero
+// no de que dia toca: este sale tambien en el celular. Las diarias no entran: seria el mismo aviso cada dia.
+const TODAY_KEY = "aviso-hoy";
+const MAX_DUE = 20;
+
+async function followedNow() {
+  const saved = await kino.library.saved({ kind: "series", limit: 100 }).catch((e) => {
+    log("aviso de hoy: sin favoritos:", e.code || "", e.message);
+    return [];
+  });
+  const names = new Set(saved.map((s) => plainName(s.title)).filter(Boolean));
+  const refs = new Set((await kino.progress.list({ limit: 100 })).filter((p) => p.resume?.episode).map((p) => p.resume.ref));
+  return ({ ref, id, title, originalTitle }) => refs.has(ref) || refs.has(id) || [title, originalTitle].some((name) => names.has(plainName(name)));
+}
+
+// El dia de la semana se queda puesto aunque la serie pare. Si sus capitulos pendientes llevan fecha, el
+// siguiente tiene que tocar ya (el sitio va a veces un dia por detras de Asia) o llevar menos de dos semanas de retraso.
+async function reallyDue(plans, now) {
+  if (!plans.length) return [];
+  const found = await api("query {" + plans.map((p, i) =>
+    ` t${i}: paginationEpisode(page: 1, limit: 100, sort: NUMBER_ASC, filter: { serie_id: ${JSON.stringify(p.serieId)}, season_number: ${Number(p.season)} }) { items { slug season_number episode_number air_date count_links } }`).join("") + " }", undefined, NEWS_WAIT);
+  const [from, to] = [dateKey(addDays(now, -14)), dateKey(addDays(now, 1))];
+  return plans.filter((_, i) => {
+    const dates = (found["t" + i]?.items || []).filter((e) => !e.count_links).map((e) => episodeOf(e).airDate).filter(Boolean).sort();
+    return !dates.length || (dates[0] >= from && dates[0] <= to);
+  });
+}
+
+async function remindToday() {
+  const now = new Date();
+  const today = dateKey(now);
+  const told = kino.storage.get(TODAY_KEY);
+  if (told === today) return;
+  // El aviso de ayer ya no es cierto.
+  if (told) {
+    await kino.notifications.clear("hoy");
+    kino.storage.set(TODAY_KEY, "");
+  }
+  const follows = await followedNow();
+  const plans = (await airingSeries(NEWS_WAIT)).map((d) => planOf(d, now))
+    .filter((p) => p && !p.daily && p.days.includes(now.getDay()) && (!p.premiere || p.premiere <= today) && !isAdult(p.item) && follows(p.item));
+  const due = (await reallyDue(plans.slice(0, MAX_DUE), now)).map((p) => p.item.title);
+  log(`aviso de hoy: ${due.length} de ${plans.length} series`);
+  if (!due.length) return;
+  const day = `${WEEK[now.getDay()].toLowerCase()} ${now.getDate()}`;
+  await kino.notifications.post({
+    id: "hoy",
+    title: shorten(due.length === 1 ? `Hoy toca capítulo de ${due[0]}` : `Hoy tocan capítulos de ${due.length} de tus series`, 79),
+    text: shorten(due.length === 1 ? `Previsto para el ${day}. Puede tardar unas horas en subirse.` : `Previstos para el ${day}: ${due.join(", ")}`, 159),
+    go: { screen: { args: { calendario: true } } },
+  });
+  kino.storage.set(TODAY_KEY, today);
+}
+
 // Kino no deja abrir una ficha desde un aviso, solo esta pantalla: aqui se ofrece ir a ella.
 function newsDialog(route) {
   const serie = route?.args?.serie;
@@ -1120,9 +1271,9 @@ function newsDialog(route) {
 const allowed = (items, unlocked) => (unlocked === true ? items : items.filter((i) => !isAdult(i)));
 const allowedRows = (rows, unlocked) => withItems(rows.map((row) => ({ ...row, items: allowed(row.items, unlocked) })));
 
-const fullRows = async (tab, unlocked) => {
+const fullRows = async (tab, unlocked, day) => {
   const [shelf, rows] = await Promise.all([tab === "inicio" ? shelfRow() : [], fullPage(tab)]);
-  return allowedRows([...shelf, ...rows], unlocked);
+  return dayRows(tab, allowedRows([...shelf, ...rows], unlocked), day);
 };
 const followsFocus = (device, caps) => device === "tv" && Boolean(caps?.includes("immersive") && caps.includes("focusDetails"));
 // Una TV sin detalle de foco conserva las filas de Kino.
@@ -1140,18 +1291,17 @@ export async function screen({ state, caps, device, insets, adultsUnlocked }) {
   let { failed } = state;
   let page = null;
   const tv = followsFocus(device, caps);
+  const day = dayOf(state);
   if (state.tab && !failed) {
     try {
-      page = pages.get(tab)?.page || await loadPage(tab);
-      page = {
-        stars: allowed(page.stars, adultsUnlocked),
-        rows: hasCards(device, caps) ? await fullRows(tab, adultsUnlocked) : allowedRows(page.rows, adultsUnlocked),
-      };
+      page = readyPage(tab)?.page || await loadPage(tab);
+      const rows = hasCards(device, caps) ? await fullRows(tab, adultsUnlocked, day) : dayRows(tab, allowedRows(page.rows, adultsUnlocked), day);
+      page = { stars: allowed(page.stars, adultsUnlocked), rows, picker: tab === "calendario" ? dayPicker(day, rows, tv) : [] };
     } catch (e) {
       failed = noticeText(e);
     }
   }
-  if (tv) return tvScreen(tab, page?.rows, failed, caps);
+  if (tv) return tvScreen(tab, page, failed, caps);
   if (caps?.includes("immersive")) return immersiveScreen(tab, page, failed, { device, insets, caps });
   return {
     type: "Scaffold",
@@ -1168,6 +1318,8 @@ export async function screen({ state, caps, device, insets, adultsUnlocked }) {
 
 export async function screenEvent(event) {
   if (event.name === "serie") return openTitle({ ...JSON.parse(event.arg), kind: "series" });
+  // El aviso de "hoy toca" abre el calendario.
+  if (event.name === "open" && event.route?.args?.calendario === true) event = { ...event, state: { ...event.state, tab: "calendario" } };
   const answer = await answerEvent(event);
   return event.name === "open" ? { ...answer, ...newsDialog(event.route) } : answer;
 }
@@ -1185,13 +1337,14 @@ async function answerEvent({ name, arg, value, state, device, caps, adultsUnlock
     history.at = 0;
     return { state: { shown: Date.now() } };
   }
+  if (name === "dia") return { state: { day: Number(arg) } };
   if (!["open", "tab", "retry"].includes(name)) return null;
   const tab = tabOf(name === "tab" ? value || arg : state.tab);
   try {
     await loadPage(tab);
-    const answer = { state: { tab, failed: null } };
+    const answer = { state: { tab, failed: null, day: null } };
     if (!hasCards(device, caps)) return answer;
-    const [row] = await fullRows(tab, adultsUnlocked);
+    const [row] = await fullRows(tab, adultsUnlocked, dayOf({}));
     if (device !== "tv") return answer;
     // Al cambiar de pestaña el foco se queda en ella; al abrir va a la primera tarjeta.
     return name === "tab" || !row ? answer : { ...answer, focus: cardKey(tab, row, row.items[0]) };

@@ -17,7 +17,8 @@
 
 ## Qué incluye
 
-- **Portada propia** con destacados y pestañas de Inicio, Doramas, Películas y Variedades.
+- **Portada propia** con destacados y pestañas de Inicio, Doramas, Películas, Variedades y Calendario.
+- **Calendario semanal** de las series en emisión: qué toca hoy y los seis días siguientes, lo que sale a diario y lo que no tiene día fijo. No muestra las que ya están completas o en pausa. Es la previsión de Doramasia: un capítulo puede tardar en subirse.
 - **Seguir viendo, Top 10** y tarjetas con los datos de cada título, en el celular y en la TV.
 - **Próximos estrenos** marcados en su tarjeta, con un aviso que explica que aún no se pueden ver.
 - **En la TV**, el fondo, el título y la sinopsis cambian con la tarjeta seleccionada.
@@ -25,6 +26,7 @@
 - **Secciones para el Inicio del celular** (Kino 1.2.0 o superior): Nuevos capítulos, Top 10, En emisión, Películas y una portada de Destacados. Se agregan desde el editor del Inicio.
 - **Widget para la pantalla de Android** con los capítulos más recientes.
 - **Avisos de capítulos nuevos** en la campanita de Kino, de las series que ves o guardas en favoritos. Al tocarlos se abre Doramasia con un acceso a la serie. Se apagan en los ajustes del plugin. En los celulares con Kino 1.3.0 o superior avisa el propio Kino.
+- **Aviso del día**: una vez al día, la campanita dice qué series tuyas tienen capítulo previsto. Al tocarlo se abre el calendario. Las que salen a diario no avisan. Se apaga en los ajustes del plugin.
 - **Descargas** en el celular, para ver sin conexión los videos cuyo servidor lo permita.
 - **Buscador** de series y películas.
 - **Categorías** por género, para doramas y películas, y títulos en emisión.
@@ -53,8 +55,8 @@ Kino busca las versiones nuevas por su cuenta. Si una pide permisos adicionales,
 | Reproducir video desde cualquier servidor | Los servidores cambian con frecuencia el dominio desde el que entregan el video. |
 | Leer lo que has visto y guardado en Kino | Mostrar en **Seguir viendo** el capítulo y el avance exactos, aunque salgas sin pausar, y saber de qué favoritos avisar. El plugin no envía tu lista a ningún sitio; para buscar capítulos nuevos solo consulta esas series en Doramasia. |
 | Descargar videos | Guardar capítulos y películas en el celular. |
-| Trabajar en segundo plano | Buscar capítulos nuevos cada seis horas; la frecuencia se puede cambiar. |
-| Mostrar avisos en la campanita | Avisar de los capítulos nuevos. |
+| Trabajar en segundo plano | Buscar capítulos nuevos y mirar qué toca hoy cada seis horas; la frecuencia se puede cambiar. |
+| Mostrar avisos en la campanita | Avisar de los capítulos nuevos y de lo que toca cada día. |
 
 ## Problemas conocidos
 

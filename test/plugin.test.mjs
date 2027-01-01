@@ -521,3 +521,104 @@ test("tras un rechazo por exceso de consultas la portada no insiste durante un m
   await plugin.widget();
   assert.deepEqual([requests.length, meter.used], before);
 });
+
+// ---------- 1.8.0 ----------
+// Jueves 31 de diciembre de 2026, a mediodia del aparato.
+const freeze = (t, day = 31) => t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, day, 12) });
+const airing = (slug, days, more, season) => dorama(slug, { _id: "id-" + slug, number_of_episodes: 12, first_air_date: "2026-12-10", seasons: [{ season_number: 1, status: "EN_EMISION", emision: true, pause: false, emision_days: days, ...season }], ...more });
+const WEEKLY = [
+  airing("jueves", ["Jueves"]), airing("viernes", ["Viernes"]), airing("finde", ["Sábado", "Domingo"]), airing("diaria", ["A Diario"]), airing("libre", []),
+  airing("adulta", ["Jueves"], { labels: [{ slug: "18" }] }),
+  airing("completa", ["Jueves"], { number_of_episodes_online: 12 }), airing("pausada", ["Jueves"], {}, { pause: true }),
+  airing("abandonada", ["Jueves"], { first_air_date: "2026-05-01" }), airing("nunca", ["Jueves"], { first_air_date: "2026-11-01", number_of_episodes_online: 0 }),
+  airing("veterana", ["Jueves"], { first_air_date: "2020-01-01", seasons: [{ season_number: 1, emision: false }, { season_number: 2, emision: true, emision_days: ["Jueves"] }] }),
+  airing("estreno", ["Jueves"], { first_air_date: "2027-01-07", number_of_episodes_online: 0 }),
+];
+// `dates`: fechas de los capitulos pendientes de cada serie.
+function fakeWeek({ dates = {}, saved = [], places = [], storage, appVersion = "1.3.0" } = {}) {
+  const posted = [];
+  const cleared = [];
+  const fake = fakeKino({
+    storage,
+    api: async (url, { body }) => {
+      const { query } = JSON.parse(body);
+      if (query.includes("paginationDorama")) return { body: JSON.stringify({ data: { list: { pageInfo: { hasNextPage: false }, items: WEEKLY } } }) };
+      const found = [...query.matchAll(/(t\d+): paginationEpisode\([^{]*filter: \{ serie_id: "id-([^"]+)"/g)];
+      return { body: JSON.stringify({ data: Object.fromEntries(found.map(([, key, slug]) => [key, { items: (dates[slug] || []).map((date, i) => ({ episode_number: i + 4, season_number: 1, slug: `${slug}-1x${i + 4}`, air_date: String(Date.parse(date)), count_links: null })) }])) }) };
+    },
+  });
+  Object.assign(globalThis.kino, {
+    device: "phone", appVersion,
+    progress: { list: async () => places.map((ref) => ({ id: ref, resume: { ref, season: 1, episode: 3 } })) },
+    library: { saved: async () => saved.map((title) => ({ title, kind: "series", ids: {} })), watched: async () => [] },
+    notifications: { post: async (n) => void posted.push(n), clear: async (id) => void cleared.push(id) },
+  });
+  return { ...fake, posted, cleared };
+}
+const runToday = async () => (await load()).job({ id: "hoy", reason: "scheduled", lastRunMs: null, attempt: 1 });
+const slugs = (rows) => Object.fromEntries(rows.map((row) => [row.title, row.items.map((i) => i.id)]));
+
+test("el calendario empieza hoy y deja fuera lo que ya no se espera", async (t) => {
+  freeze(t);
+  const { requests } = fakeWeek();
+  const { rows, tab } = await (await load()).section({ tab: "calendario" });
+  assert.equal(tab, "calendario");
+  assert.deepEqual(slugs(rows), {
+    "Hoy, jueves": ["jueves", "adulta", "veterana"], "Mañana, viernes": ["viernes"], "Sábado": ["finde"], "Domingo": ["finde"],
+    "A diario": ["diaria"], "Sin día fijo": ["libre"],
+  });
+  assert.ok(requests.length <= 2);
+});
+
+test("la pantalla enseña el dia elegido, sin +18, y al pasar la medianoche cambia de hoy", async (t) => {
+  freeze(t);
+  for (const device of [{ device: "tv", caps: ["immersive", "focusDetails"] }, { device: "phone", caps: ["immersive"] }, { device: "phone", caps: [] }]) {
+    t.mock.timers.setTime(new Date(2026, 11, 31, 12).getTime());
+    fakeWeek();
+    const plugin = await load();
+    const { state } = await plugin.screenEvent({ name: "tab", arg: "calendario", state: {}, ...device });
+    const draw = async (more) => JSON.stringify(await plugin.screen({ state: { ...state, ...more }, ...device }));
+    const today = await draw();
+    for (const name of ["Serie jueves", "Serie diaria", "Serie libre"]) assert.ok(today.includes(name), name);
+    assert.doesNotMatch(today, /Serie (viernes|adulta|finde)/);
+    const chosen = await plugin.screenEvent({ name: "dia", arg: "6", state, ...device });
+    assert.match(await draw(chosen.state), /Serie finde/);
+    assert.match(await draw({ day: 1 }), /No hay capítulos previstos para el lunes/);
+    t.mock.timers.setTime(new Date(2027, 0, 1, 0, 5).getTime());
+    assert.match(await draw(), /Serie viernes/);
+  }
+});
+
+test("avisa una vez al dia de lo que toca, y retira el aviso al dia siguiente", async (t) => {
+  freeze(t);
+  const follow = { saved: ["Serie jueves", "Serie viernes", "Serie diaria", "Serie adulta"], places: ["veterana"] };
+  const { storage, posted } = fakeWeek(follow);
+  await runToday();
+  await runToday();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].title, "Hoy tocan capítulos de 2 de tus series");
+  assert.equal(posted[0].text, "Previstos para el jueves 31: Serie jueves, Serie veterana");
+  t.mock.timers.setTime(new Date(2027, 0, 2, 9).getTime());
+  const next = fakeWeek({ ...follow, storage });
+  await runToday();
+  assert.deepEqual([next.cleared, next.posted], [["hoy"], []]);
+});
+
+test("el aviso de hoy mira las fechas de los capitulos pendientes", async (t) => {
+  freeze(t);
+  for (const [dates, told] of [[["2026-12-31"], 1], [["2027-01-01"], 1], [["2026-12-24"], 1], [[], 1], [["2027-01-07"], 0], [["2026-11-25", "2026-12-30"], 0]]) {
+    const { posted } = fakeWeek({ saved: ["Serie jueves"], dates: { jueves: dates } });
+    await runToday();
+    assert.equal(posted.length, told, dates.join());
+    if (told) assert.equal(posted[0].title, "Hoy toca capítulo de Serie jueves");
+  }
+});
+
+test("el aviso de hoy cabe en una tarea y abre el calendario", async (t) => {
+  freeze(t);
+  const { requests, posted } = fakeWeek({ saved: ["Serie jueves"] });
+  await runToday();
+  assert.ok(requests.length <= 10 && requests.reduce((sum, r) => sum + r.timeoutMs, 0) < 20000);
+  const answer = await (await load()).screenEvent({ name: "open", state: {}, device: "phone", caps: ["immersive"], route: { name: "main", params: {}, args: posted[0].go.screen.args } });
+  assert.equal(answer.state.tab, "calendario");
+});
