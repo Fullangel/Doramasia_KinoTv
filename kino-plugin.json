@@ -1,7 +1,7 @@
 {
   "id": "doramasia",
   "name": "Doramasia",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "apiVersion": 37,
   "entry": "plugin.js",
   "description": "Doramas, películas y variedades de Asia, tomados de doramasia.com, con portada propia, buscador y categorías por género. No pide cuenta. Plugin no oficial.",
@@ -176,6 +176,6 @@
   },
   "signature": {
     "authorKey": "b02f1b9abe04f2d9fd8e75a97044cf25e399cb5bb2c5ec4e875c6666e307a5a6",
-    "value": "071d36c0d557b04536ec61e8ca81a367e99f13713f598a4dbf51afebc37c9d57fadc08fac2d2e68b36a56fc62faa53728d350e2dae46a85f13de76254dd2a203"
+    "value": "5aeda41ec4454cb5dbaf6a3ca95037a35276159a8e62ec79369209ade30c0fe40087e2f6b2c18e5acb936ba21c8ce8288f31c15f0c105e0832ffa3767d5f3c0a"
   }
 }

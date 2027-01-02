@@ -534,17 +534,19 @@ const WEEKLY = [
   airing("veterana", ["Jueves"], { first_air_date: "2020-01-01", seasons: [{ season_number: 1, emision: false }, { season_number: 2, emision: true, emision_days: ["Jueves"] }] }),
   airing("estreno", ["Jueves"], { first_air_date: "2027-01-07", number_of_episodes_online: 0 }),
 ];
-// `dates`: fechas de los capitulos pendientes de cada serie.
-function fakeWeek({ dates = {}, saved = [], places = [], storage, appVersion = "1.3.0" } = {}) {
+// `dates`: fechas de los capitulos pendientes de cada serie, tras los tres ya subidos. `chapters`: su lista entera, si hace falta otra.
+function fakeWeek({ dates = {}, chapters = {}, weekly = WEEKLY, saved = [], places = [], storage, appVersion = "1.3.0" } = {}) {
   const posted = [];
   const cleared = [];
   const fake = fakeKino({
     storage,
     api: async (url, { body }) => {
       const { query } = JSON.parse(body);
-      if (query.includes("paginationDorama")) return { body: JSON.stringify({ data: { list: { pageInfo: { hasNextPage: false }, items: WEEKLY } } }) };
-      const found = [...query.matchAll(/(t\d+): paginationEpisode\([^{]*filter: \{ serie_id: "id-([^"]+)"/g)];
-      return { body: JSON.stringify({ data: Object.fromEntries(found.map(([, key, slug]) => [key, { items: (dates[slug] || []).map((date, i) => ({ episode_number: i + 4, season_number: 1, slug: `${slug}-1x${i + 4}`, air_date: String(Date.parse(date)), count_links: null })) }])) }) };
+      if (query.includes("paginationDorama")) return { body: JSON.stringify({ data: { list: { pageInfo: { hasNextPage: false }, items: weekly } } }) };
+      const found = [...query.matchAll(/([ta]\d+): paginationEpisode\([^{]*filter: \{ serie_id: "id-([^"]+)"(?:, season_number: (\d+))?/g)];
+      const chapter = (season, number, date, count_links) => ({ season_number: season, episode_number: number, air_date: String(Date.parse(date)), count_links });
+      const listOf = (slug) => chapters[slug]?.map((c) => chapter(...c)) || [1, 2, 3].map((n) => chapter(1, n, "2026-12-10", 8)).concat((dates[slug] || []).map((date, i) => chapter(1, i + 4, date, null)));
+      return { body: JSON.stringify({ data: Object.fromEntries(found.map(([, key, slug, season]) => [key, { pageInfo: { hasNextPage: false }, items: listOf(slug).filter((e) => !season || e.season_number === Number(season)) }])) }) };
     },
   });
   Object.assign(globalThis.kino, {
@@ -612,6 +614,25 @@ test("el aviso de hoy mira las fechas de los capitulos pendientes", async (t) =>
     await runToday();
     assert.equal(posted.length, told, dates.join());
     if (told) assert.equal(posted[0].title, "Hoy toca capítulo de Serie jueves");
+  }
+});
+
+test("un capitulo ya subido que el sitio no conto no retrasa el aviso de hoy", async (t) => {
+  freeze(t);
+  const old = "2026-11-25";
+  const [today, later] = ["2026-12-31", "2027-01-07"];
+  const two = { seasons: [{ season_number: 1, emision: false }, { season_number: 2, emision: true, emision_days: ["Jueves"] }] };
+  const cases = [
+    ["una temporada", {}, 3, [[1, 1, old, null], [1, 2, old, null], [1, 3, old, 8], [1, 4, today, null]], 1],
+    ["una temporada, el siguiente es la otra semana", {}, 3, [[1, 1, old, null], [1, 2, old, null], [1, 3, old, 8], [1, 4, later, null]], 0],
+    ["la segunda temporada", two, 4, [[1, 1, old, 8], [1, 2, old, 8], [2, 1, old, null], [2, 2, old, 8], [2, 3, today, null]], 1],
+    ["la primera, entera sin contar", two, 3, [[1, 1, old, null], [1, 2, old, null], [2, 1, old, 8], [2, 2, later, null]], 0],
+    ["parada de verdad", {}, 1, [[1, 1, old, 8], [1, 2, old, null], [1, 3, today, null]], 0],
+  ];
+  for (const [name, more, online, list, told] of cases) {
+    const { posted } = fakeWeek({ saved: ["Serie x"], weekly: [airing("x", ["Jueves"], { number_of_episodes_online: online, ...more })], chapters: { x: list } });
+    await runToday();
+    assert.equal(posted.length, told, name);
   }
 });
 
@@ -1070,4 +1091,166 @@ test("si adelantar falla no se insiste, y la pestaña se pide al pulsarla", asyn
   catalog.broken = false;
   await app.press("tab", "peliculas");
   assert.ok(byKey(await app.draw(), "peliculas-top"));
+});
+
+// `seasons`: por temporada, los `count_links` de sus capitulos. `linked`: capitulos sin contar que si tienen video.
+function fakeChapters({ online, seasons, linked = [], linksFail, storage }) {
+  const asked = [];
+  const api = async (url, { body }) => {
+    const { query, variables } = JSON.parse(body);
+    if (query.includes("detailDorama")) {
+      return { body: JSON.stringify({ data: { serie: dorama("serie", { _id: "s", number_of_episodes_online: online, seasons: Object.keys(seasons).map((n) => ({ season_number: Number(n) })) }) } }) };
+    }
+    if (query.includes("getEpisodeLinks")) {
+      if (linksFail) return { status: 503, body: "" };
+      const found = [...query.matchAll(/(e\d+): getEpisodeLinks\(id: "([^"]+)"/g)];
+      asked.push(...found.map((m) => m[2]));
+      return { body: JSON.stringify({ data: Object.fromEntries(found.map(([, key, id]) => [key, { links_online: linked.includes(id) ? [{ server: "1" }] : [] }])) }) };
+    }
+    const n = variables.season;
+    const items = seasons[n].map((count_links, i) => ({ _id: `${n}x${i + 1}`, slug: `serie-${n}x${i + 1}`, season_number: n, episode_number: i + 1, count_links }));
+    return { body: JSON.stringify({ data: { eps: { pageInfo: { hasNextPage: false }, items } } }) };
+  };
+  fakeKino({ api, storage });
+  return asked;
+}
+const listed = async () => (await (await load()).episodes("serie")).episodes.map((e) => `${e.season}x${e.number}`);
+
+test("una temporada sin contar sale entera si el total del sitio la incluye", async () => {
+  const asked = fakeChapters({ online: 4, seasons: { 1: [8, 8], 2: [null, null] } });
+  assert.deepEqual(await listed(), ["1x1", "1x2", "2x1", "2x2"]);
+  assert.deepEqual(asked, [], "no hace falta preguntar por cada capitulo");
+});
+
+test("los capitulos anunciados siguen fuera, sin preguntar por ellos", async () => {
+  const asked = fakeChapters({ online: 2, seasons: { 1: [8, 8], 2: [null, 0] } });
+  assert.deepEqual(await listed(), ["1x1", "1x2"]);
+  assert.deepEqual(asked, []);
+});
+
+test("si solo una parte de los capitulos sin contar tiene video, se busca hasta cual y se recuerda", async () => {
+  const nulls = (n) => Array(n).fill(null);
+  const ids = (season, n) => Array.from({ length: n }, (_, i) => `${season}x${i + 1}`);
+  const linked = [...ids(1, 14), ...ids(2, 3), ...ids(3, 7)];
+  const mixed = { online: 25, seasons: { 1: nulls(30), 2: nulls(3), 3: nulls(7), 4: nulls(6), 5: [8, 0] }, linked, storage: new Map() };
+  const asked = fakeChapters(mixed);
+  assert.deepEqual(await listed(), [...linked, "5x1"]);
+  assert.ok(asked.length <= 15, `la API solo admite 15 por minuto: ${asked.length}`);
+  const again = fakeChapters(mixed);
+  assert.deepEqual(await listed(), [...linked, "5x1"]);
+  assert.deepEqual(again, [], "mientras el total no cambie no se vuelve a preguntar");
+  fakeChapters({ ...mixed, storage: new Map(), linksFail: true });
+  assert.deepEqual(await listed(), ["5x1"], "si la consulta falla, la ficha abre con lo seguro");
+});
+
+// ---------- quitar de "Seguir viendo" y "Finalizados" ----------
+// `series`: { slug: { online, total, airing, seasons: { 1: capitulos } } }. El avance se guarda como en Kino.
+function fakeShelves({ series = {}, entries = [], down } = {}) {
+  const kept = new Map(entries.map((e, i) => [e.id, { fraction: 0.5, done: false, updatedAtMs: entries.length - i, ...e }]));
+  let clock = 1000;
+  const world = { series, kept, down };
+  const detail = (slug) => {
+    const s = world.series[slug];
+    return s ? dorama(slug, { _id: slug, number_of_episodes_online: s.online, number_of_episodes: s.total, seasons: Object.keys(s.seasons).map((n) => ({ season_number: Number(n), status: s.airing ? "EN_EMISION" : "FINALIZADO", emision: Boolean(s.airing), emision_days: ["Lunes"] })) }) : null;
+  };
+  const api = async (url, { body }) => {
+    const { query, variables } = JSON.parse(body);
+    if (world.down) return { status: 503, body: "" };
+    const answer = (data) => ({ body: JSON.stringify({ data }) });
+    if (variables?.slug) return answer({ serie: detail(variables.slug) });
+    if (query.includes("paginationEpisode")) {
+      const s = world.series[variables.id];
+      const items = Array.from({ length: s.seasons[variables.season] }, (_, i) => ({ _id: `${variables.season}x${i}`, slug: `${variables.id}-${variables.season}x${i + 1}`, season_number: variables.season, episode_number: i + 1, count_links: 5 }));
+      return answer({ eps: { pageInfo: { hasNextPage: false }, items } });
+    }
+    const cards = [...query.matchAll(/ (t\d+): (\w+)\(filter: \{ slug: "([^"]+)"/g)];
+    if (cards.length) return answer(Object.fromEntries(cards.map(([, key, what, slug]) => [key, what === "detailMovie" ? movie(slug) : detail(slug)])));
+    return goodApi(url, { body });
+  };
+  fakeKino({ site: goodSite, api });
+  kino.progress = {
+    get: async (id) => kept.get(id) ?? null,
+    set: async (e) => void kept.set(e.id, { ...JSON.parse(JSON.stringify(e)), updatedAtMs: clock++ }),
+    clear: async (id) => void kept.delete(id),
+    list: async () => [...kept.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs),
+  };
+  return world;
+}
+const seen = (ref, more = {}, resume = {}) => ({ id: ref.replace("/", "~"), ...more, resume: { ref, at: 1, ...(ref.includes("/") ? {} : { season: 1, episode: 2 }), ...resume } });
+const ended = (ref, resume) => seen(ref, { done: true, fraction: 1 }, resume);
+const shelfIds = (tree, row) => (byKey(tree, "inicio-" + row)?.children[0].children || []).map((n) => n.key.replace(`inicio-${row}-`, ""));
+async function settle(app) {
+  for (let i = 0; (await app.draw()).every && i < 20; i++) await app.press("adelantar");
+  return app.draw();
+}
+
+test("la pulsacion larga quita un titulo de Seguir viendo y vuelve si se reproduce otra vez", async () => {
+  for (const device of [PHONE, TV]) {
+    const world = fakeShelves({ series: { ana: { online: 4, total: 4, seasons: { 1: 4 } }, eva: { online: 4, total: 4, seasons: { 1: 4 } } }, entries: [seen("ana"), seen("eva")] });
+    const app = await openTab("inicio", device);
+    const card = byKey(await app.draw(), "inicio-seguir-ana");
+    const { menu } = await app.press(card.onLongPress.event, card.onLongPress.arg);
+    assert.equal(menu.title, "Serie ana");
+    assert.deepEqual(menu.items.map((i) => i.label), ["Quitar de Seguir viendo", "Marcar como finalizado"]);
+    const { focus } = await app.press(menu.items[0].onTap, menu.items[0].arg);
+    assert.equal(focus, device === TV ? "inicio-seguir-eva" : undefined);
+    const tree = await app.draw();
+    assert.deepEqual(shelfIds(tree, "seguir"), ["eva"]);
+    assert.deepEqual(shelfIds(tree, "finalizados"), []);
+    assert.equal(byKey(tree, "inicio-doramas")?.children[0].children[0].onLongPress, undefined, "solo en estas dos filas");
+    assert.ok(!world.kept.has("ana"));
+    await app.plugin.playerEvent({ type: "paused" }, { kind: "episode", ref: "ana-1x2", title: "Ana", positionMs: 30, durationMs: 60 });
+    assert.deepEqual(shelfIds(await app.draw(), "seguir"), ["ana", "eva"]);
+  }
+});
+
+test("marcar como finalizado lo pasa a la ultima fila, y de ahi tambien se quita", async () => {
+  fakeShelves({ series: { ana: { online: 4, total: 16, airing: true, seasons: { 1: 4 } } }, entries: [seen("ana")] });
+  const app = await openTab("inicio", PHONE);
+  await app.press("finalizar", JSON.stringify({ id: "ana", row: "seguir" }));
+  const tree = await settle(app);
+  assert.deepEqual(shelfIds(tree, "seguir"), []);
+  assert.deepEqual(shelfIds(tree, "finalizados"), ["ana"], "manda lo que dice la persona aunque siga en emision");
+  const rows = nodesOf(tree).filter((n) => n.type === "SingleChildScrollView" && /^inicio-/.test(n.key)).map((n) => n.key);
+  assert.equal(rows.at(-1), "inicio-finalizados");
+  const { onLongPress } = byKey(tree, "inicio-finalizados-ana");
+  const { menu } = await app.press(onLongPress.event, onLongPress.arg);
+  assert.deepEqual(menu.items.map((i) => i.label), ["Quitar de Finalizados"]);
+  await app.press(menu.items[0].onTap, menu.items[0].arg);
+  assert.deepEqual(shelfIds(await app.draw(), "finalizados"), []);
+});
+
+test("al terminar pasan a Finalizados la pelicula y la serie completa, no la que sigue en emision", async () => {
+  const world = fakeShelves({ series: {
+    completa: { online: 2, total: 2, seasons: { 1: 2 } },
+    emision: { online: 2, total: 12, airing: true, seasons: { 1: 2 } },
+  } });
+  const app = await openTab("inicio", PHONE);
+  const finish = (ref) => app.plugin.playerEvent({ type: "ended" }, { kind: ref.includes("/") ? "movie" : "episode", ref, title: ref, positionMs: 60, durationMs: 60 });
+  for (const ref of ["completa-1x2", "emision-1x2", "peliculas/peli"]) await finish(ref);
+  const tree = await settle(app);
+  assert.deepEqual(shelfIds(tree, "finalizados").sort(), ["completa", "peli"]);
+  assert.deepEqual(shelfIds(tree, "seguir"), []);
+  // Sube otro capitulo: vuelve a "Seguir viendo" al abrir otra vez.
+  world.series.emision = { online: 3, total: 12, airing: true, seasons: { 1: 3 } };
+  const again = await settle(await openTab("inicio", PHONE));
+  assert.deepEqual(shelfIds(again, "seguir"), ["emision"]);
+  assert.ok(JSON.stringify(byKey(again, "inicio-seguir-emision")).includes("Sigue: Capítulo 3"));
+});
+
+test("lo acabado antes de esta version se revisa: completo, con otra temporada o en emision", async () => {
+  const many = Object.fromEntries(Array.from({ length: 6 }, (_, i) => ["s" + i, { online: 2, total: 2, seasons: { 1: 2 } }]));
+  const world = fakeShelves({
+    series: { ...many, sabuesos: { online: 4, total: 4, seasons: { 1: 2, 2: 2 } }, emision: { online: 2, total: 12, airing: true, seasons: { 1: 2 } } },
+    entries: [ended("sabuesos"), ended("emision"), ended("borrada"), ...Object.keys(many).map((ref, i) => ended(ref, { at: i }))],
+    down: true,
+  });
+  const offline = await settle(await openTab("inicio", PHONE));
+  assert.deepEqual(shelfIds(offline, "finalizados"), [], "sin red no se da nada por finalizado");
+  world.down = false;
+  const tree = await settle(await openTab("inicio", PHONE));
+  assert.deepEqual(shelfIds(tree, "seguir"), ["sabuesos"]);
+  assert.ok(JSON.stringify(byKey(tree, "inicio-seguir-sabuesos")).includes("T2 · Cap. 1"));
+  assert.deepEqual(shelfIds(tree, "finalizados"), ["s5", "s4", "s3", "s2", "s1", "s0"], "lo ultimo visto, primero");
+  assert.equal(world.kept.get("emision").resume.closed, undefined);
 });

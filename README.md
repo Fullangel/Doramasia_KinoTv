@@ -20,6 +20,7 @@
 - **Portada propia** con destacados y pestañas de Inicio, Doramas, Películas, Variedades y Calendario.
 - **Calendario semanal** de las series en emisión: qué toca hoy y los seis días siguientes, lo que sale a diario y lo que no tiene día fijo. No muestra las que ya están completas o en pausa. Es la previsión de Doramasia: un capítulo puede tardar en subirse.
 - **Seguir viendo, Top 10** en el Inicio y en cada sección, y tarjetas con los datos de cada título, en el celular y en la TV.
+- **Finalizados**, al final del Inicio. Mantén pulsada una tarjeta de Seguir viendo (OK en la TV) para quitarla o marcarla como finalizada.
 - **Próximos estrenos** marcados en su tarjeta, con un aviso que explica que aún no se pueden ver.
 - **En la TV**, el fondo, el título y la sinopsis cambian con la tarjeta seleccionada.
 - **Filas en el Inicio de Kino** con los últimos episodios y estrenos. Si doramasia.com no responde, se muestra la última portada guardada.

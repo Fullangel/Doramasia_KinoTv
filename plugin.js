@@ -510,9 +510,9 @@ const addDays = (date, days) => new Date(date.getFullYear(), date.getMonth(), da
 // Dia del aparato, como "2026-12-31": se compara con las fechas del sitio, que no llevan hora.
 const dateKey = (date) => [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
 
+const AIRING_FIELDS = DORAMA_FIELDS.replace("status emision", "status emision pause emision_days");
 async function airingSeries(timeoutMs) {
-  const fields = DORAMA_FIELDS.replace("status emision", "status emision pause emision_days");
-  const page = (n) => `paginationDorama(page: ${n}, limit: 100, sort: _ID_DESC, filter: { emision: true }) { items { ${fields} } }`;
+  const page = (n) => `paginationDorama(page: ${n}, limit: 100, sort: _ID_DESC, filter: { emision: true }) { items { ${AIRING_FIELDS} } }`;
   const { list, next } = await api(`query { list: ${page(1)} next: ${page(2)} }`, undefined, timeoutMs);
   return [...list.items, ...(next?.items || [])];
 }
@@ -531,9 +531,17 @@ function planOf(d, now) {
   if (sinceWeeks > (online ? (total || 52) + 8 : 4)) return null;
   const days = season.emision_days || [];
   return {
-    item, premiere, serieId: d._id, season: season.season_number, daily: days.includes("A Diario"),
+    item, premiere, online, serieId: d._id, season: season.season_number, several: seasons.length > 1, daily: days.includes("A Diario"),
     days: days.map((day) => WEEK.indexOf(day)).filter((n) => n >= 0),
   };
+}
+
+// Si a una serie le faltan capitulos por salir. Una en pausa los sigue debiendo; una abandonada, no.
+function stillAiring(d, now) {
+  const seasons = d.seasons || [];
+  if (d.number_of_episodes && d.number_of_episodes_online >= d.number_of_episodes) return false;
+  const season = [...seasons].reverse().find((s) => s.emision);
+  return season ? Boolean(season.pause || planOf(d, now)) : seasons.some((s) => LIVE_STATUS.includes(s.status));
 }
 
 // Filas del calendario y, de cada serie, que dias sale.
@@ -653,18 +661,19 @@ async function loadAhead(current) {
   if (Date.now() - pressedAt < IDLE) return null;
   const tab = nextTab(current);
   try {
-    if (tab) {
+    if (reviewDue()) await reviewFinished();
+    else if (tab) {
       // La vieja se sigue viendo hasta que la nueva esta completa.
       const page = await tabPage(tab);
       await fillPage(tab, page);
       pages.set(tab, { page, at: Date.now() });
     }
   } catch (e) {
-    failedAt.set(tab, Date.now());
+    if (tab) failedAt.set(tab, Date.now());
     log("adelantar", tab, "fallo:", e.code || "", e.message);
   }
   // Se dibuja otra vez solo al terminar: pone lo nuevo y quita el temporizador.
-  return nextTab(current) ? null : { state: { ahead: Date.now() } };
+  return nextTab(current) || reviewDue() ? null : { state: { ahead: Date.now() } };
 }
 
 // Recorta al final de una frase si queda bastante texto; si no, en una palabra completa.
@@ -788,7 +797,7 @@ function immersiveScreen(tab, view, failed, { device, insets, caps }) {
     type: "Scaffold", immersive: true,
     ...(view?.cards && caps.includes("lifecycle") ? { lifecycle: { show: "show" } } : {}),
     ...(view?.back ? { onBack: view.back } : {}),
-    ...(view?.cards && nextTab(tab) ? { every: AHEAD } : {}),
+    ...(view?.cards && (nextTab(tab) || reviewDue()) ? { every: AHEAD } : {}),
     body: {
       type: "SingleChildScrollView", key: "cuerpo-" + (view?.key || tab),
       children: [
@@ -906,10 +915,11 @@ async function soonAnswer(tab, ref) {
 
 // `lines`: renglones para el nombre.
 function wideCard(item, key, tv, lines = 1) {
-  const note = item.note || cardNote(item);
+  const note = item.note ?? cardNote(item);
   const bar = item.fraction > 0;
   return {
     type: "Stack", key, width: 200, borderRadius: "medium", onTap: pressCard(item, tv && key), ...(tv ? { focusData: focusOf(item) } : {}),
+    ...(item.hold ? { onLongPress: { event: "mantener", arg: JSON.stringify({ ...item.hold, title: item.title }) } } : {}),
     children: [
       { type: "Image", url: item.backdrop || item.poster, alt: item.title, width: 200, aspect: "16:9", fit: "cover", focus: item.backdrop ? "center" : "top" },
       { type: "Image", url: SHADE_BOTTOM, fit: "cover", positioned: { left: 0, right: 0, bottom: 0, height: (bar ? 88 : 76) + (lines - 1) * 20 } },
@@ -1567,7 +1577,7 @@ function tvScreen(tab, view, failed, caps) {
     type: "Scaffold", immersive: true,
     ...(caps.includes("lifecycle") ? { lifecycle: { show: "show" } } : {}),
     ...(view?.back ? { onBack: view.back } : {}),
-    ...(view && nextTab(tab) ? { every: AHEAD } : {}),
+    ...(view && (nextTab(tab) || reviewDue()) ? { every: AHEAD } : {}),
     body: {
       type: "Column", fill: true,
       children: [{
@@ -1661,6 +1671,12 @@ function placeLabel({ season, episode, minutes }, fraction) {
   return chapterName(season, episode) + (left && " · quedan " + left);
 }
 
+// `after` es el capitulo que termino: el historial de Kino lo seguira dando hasta que se abra el siguiente.
+const setNext = (id, { season, episode, ref, minutes, name, at }, next) => kino.progress.set({
+  id, fraction: 0, done: false, label: "Sigue: " + chapterName(next.season, next.number),
+  resume: { ref, minutes, name, at, season: next.season, episode: next.number, after: `${season}x${episode}` },
+});
+
 // `titleRef` es la serie o la pelicula; una pelicula no lleva `episode`.
 async function keepPlace(type, { titleRef, season, episode, positionMs, durationMs, name }) {
   const id = placeId(titleRef);
@@ -1671,9 +1687,12 @@ async function keepPlace(type, { titleRef, season, episode, positionMs, duration
   const fraction = durationMs > 0 && positionMs >= 0 ? Math.min(1, positionMs / durationMs) : 0;
   if (type === "ended" || fraction >= FINISHED) {
     const next = episode && (await episodes(titleRef)).episodes.find((e) => e.season > season || (e.season === season && e.number > episode));
-    if (!next) return kino.progress.set({ id, fraction: 1, done: true, resume: place });
-    // `after` es el capitulo que termino: el historial de Kino lo seguira dando hasta que se abra el siguiente.
-    return kino.progress.set({ id, fraction: 0, done: false, label: "Sigue: " + chapterName(next.season, next.number), resume: { ...place, season: next.season, episode: next.number, after: `${season}x${episode}` } });
+    // Una pelicula acaba aqui; de una serie falta saber si aun salen capitulos: lo mira `reviewFinished`.
+    if (!next) {
+      if (!titleRef.startsWith("peliculas/")) reviewedAt = 0;
+      return kino.progress.set({ id, fraction: 1, done: true, resume: { ...place, closed: titleRef.startsWith("peliculas/") || undefined } });
+    }
+    return setNext(id, place, next);
   }
   // Al empezar aun no se ha saltado al punto guardado: no se pisa el avance del mismo capitulo.
   const same = type === "started" && kept && !kept.done && kept.fraction > 0 && kept.resume?.season === season && kept.resume?.episode === episode;
@@ -1765,26 +1784,105 @@ async function withHistory(p, entry) {
   return { ...p, fraction: entry.progress, label: placeLabel({ season, episode, minutes: resume.minutes }, entry.progress) };
 }
 
-async function shelfRow() {
-  if (!canKeepPlace()) return [];
+// Filas "Seguir viendo" y "Finalizados"; la segunda, solo con el nombre: Inicio roza los 600 nodos que admite Kino.
+// `hold` es lo que necesita el menu de la pulsacion larga.
+const NO_SHELVES = { going: [], finished: [] };
+async function shelves() {
+  if (!canKeepPlace()) return NO_SHELVES;
   try {
-    const places = (await kino.progress.list({ limit: 100 })).filter((p) => !p.done && isPlace(p)).slice(0, ROW_CARDS);
-    if (!places.length) return [];
-    for (const p of places) readCard(p.resume.ref);
-    const [list] = await Promise.all([kinoHistory(), lookUp(places.map((p) => p.resume.ref))]);
+    const all = (await kino.progress.list({ limit: 100 })).filter(isPlace);
+    const places = all.filter((p) => !p.done).slice(0, ROW_CARDS);
+    unsure = all.filter((p) => p.done && !isClosed(p));
+    const closed = all.filter((p) => p.done && isClosed(p)).sort((a, b) => (b.resume.at || 0) - (a.resume.at || 0)).slice(0, ROW_CARDS);
+    const refs = [...places, ...closed].map((p) => p.resume.ref);
+    if (!refs.length) return NO_SHELVES;
+    for (const ref of refs) readCard(ref);
+    const [list] = await Promise.all([places.length ? kinoHistory() : [], lookUp(refs)]);
     const matches = matchHistory(places, list);
     const current = await Promise.all(places.map((p) => withHistory(p, matches.get(p.id)).catch(() => p)));
-    const items = current.filter((p) => !p.done).map((p) => {
-      const item = looked.get(p.resume.ref);
-      if (item && (item.backdrop || item.poster)) return { ...item, note: p.label, fraction: p.fraction };
-      log("seguir viendo: sin ficha", p.resume.ref);
-      return null;
-    }).filter(Boolean);
-    log(`seguir viendo: ${items.length} titulos, ${matches.size} con historial de Kino (${list.length} vistos)`);
-    return withItems([{ id: "seguir", title: "Seguir viendo", items }]);
+    // Lo que el historial acaba de dar por terminado.
+    const ended = current.filter((p) => p.done);
+    unsure.push(...ended.filter((p) => !isClosed(p)));
+    const cards = (row, list, more) => withItems([{
+      ...row, items: list.map((p) => {
+        const item = looked.get(p.resume.ref);
+        if (item && (item.backdrop || item.poster)) return { ...item, ...more(p), hold: { id: p.id, row: row.id } };
+        log(row.id + ": sin ficha", p.resume.ref);
+        return null;
+      }).filter(Boolean),
+    }]);
+    const going = cards({ id: "seguir", title: "Seguir viendo" }, current.filter((p) => !p.done), (p) => ({ note: p.label, fraction: p.fraction }));
+    const finished = cards({ id: "finalizados", title: "Finalizados" }, [...ended.filter(isClosed), ...closed].slice(0, ROW_CARDS), () => ({ note: "" }));
+    log(`seguir viendo: ${places.length} titulos, ${matches.size} con historial de Kino (${list.length} vistos); ${closed.length} finalizados`);
+    return { going, finished };
   } catch (e) {
     log("seguir viendo:", e.code || "", e.message);
-    return [];
+    return NO_SHELVES;
+  }
+}
+
+// Una serie vista hasta lo ultimo que hay puede seguir en emision: hasta saberlo no sale en "Finalizados". Se mira con
+// la pantalla ya abierta, para no retrasarla, y se repite por si han subido otro capitulo.
+const isClosed = (p) => p.resume.closed === true || p.resume.ref.startsWith("peliculas/");
+let unsure = [];
+let reviewedAt = 0;
+const reviewDue = () => unsure.length > 0 && Date.now() - reviewedAt > PAGE_TTL;
+async function reviewFinished() {
+  // Las que mas tiempo llevan sin mirarse, primero: `set` las pone al principio de la lista. De cinco en cinco, porque
+  // cada una puede pedir sus capitulos.
+  const group = unsure.splice(-5);
+  if (!unsure.length) reviewedAt = Date.now();
+  const found = await api("query {" + group.map(({ resume: { ref } }, i) =>
+    ` t${i}: detailDorama(filter: { slug: ${JSON.stringify(ref.slice(ref.indexOf("/") + 1))} }) { ${AIRING_FIELDS} }`).join("") + " }", undefined, CARDS_WAIT).catch((e) => {
+    // No se insiste hasta pasado un rato.
+    reviewedAt = Date.now();
+    throw e;
+  });
+  for (const [i, p] of group.entries()) {
+    const serie = found["t" + i];
+    const { ref, season, episode, online } = p.resume;
+    try {
+      // Una ya revisada solo cambia si cambia el total de capitulos subidos.
+      if (serie && episode && serie.number_of_episodes_online !== online) {
+        const next = (await episodes(ref)).episodes.find((e) => e.season > season || (e.season === season && e.number > episode));
+        if (next) {
+          await setNext(p.id, p.resume, next);
+          continue;
+        }
+      }
+      const closed = !serie || !stillAiring(serie, new Date()) || undefined;
+      await kino.progress.set({ id: p.id, fraction: 1, done: true, resume: { ...p.resume, online: serie?.number_of_episodes_online, closed } });
+    } catch (e) {
+      log("finalizados:", ref, e.code || "", e.message);
+    }
+  }
+}
+
+// Menu de la pulsacion larga en una tarjeta de esas dos filas.
+function holdMenu({ id, row, title }) {
+  const arg = JSON.stringify({ id, row });
+  const remove = (label) => ({ label, icon: "delete", onTap: "olvidar", arg });
+  return {
+    menu: {
+      title: shorten(title, 80),
+      items: row === "finalizados" ? [remove("Quitar de Finalizados")]
+        : [remove("Quitar de Seguir viendo"), { label: "Marcar como finalizado", icon: "check", onTap: "finalizar", arg }],
+    },
+  };
+}
+
+async function changeShelf(name, { id, row: rowId }, { tv, unlocked }) {
+  try {
+    const p = await kino.progress.get(id);
+    if (p && name === "olvidar") await kino.progress.clear(id);
+    else if (p) await kino.progress.set({ id, fraction: 1, done: true, resume: { ...p.resume, at: Date.now(), closed: true } });
+    // La tarjeta ya no esta: en la TV el foco pasa a la primera de su fila o, si era la unica, a la primera de todas.
+    const rows = tv ? await fullRows("inicio", unlocked) : [];
+    const row = rows.find((r) => r.id === rowId) || rows[0];
+    return { state: { shown: Date.now(), opened: null }, ...(row ? { focus: cardKey("inicio", row, row.items[0]) } : {}), toast: name === "olvidar" ? "Quitado de la lista" : "Está en Finalizados, al final de Inicio" };
+  } catch (e) {
+    log(name, id, e.code || "", e.message);
+    return { toast: "No se pudo cambiar. Inténtalo otra vez." };
   }
 }
 
@@ -1897,15 +1995,30 @@ async function followedNow() {
   return ({ ref, id, title, originalTitle }) => refs.has(ref) || refs.has(id) || [title, originalTitle].some((name) => names.has(plainName(name)));
 }
 
+// Capitulos de la temporada en emision que aun no tienen video.
+// Los que el sitio no conto (ver `withVideo`) cuentan como subidos si el total de la serie los incluye, por orden.
+function pendingOf({ online, season }, own, all = own) {
+  const pending = (own?.items || []).filter((e) => !e.count_links);
+  // Con mas de una pagina no estan todos y no se puede echar la cuenta.
+  if (!all || all.pageInfo.hasNextPage) return pending;
+  const before = all.items.filter((e) => e.count_links || (e.count_links == null && e.season_number < season)).length;
+  let uploaded = (online || 0) - before;
+  return pending.filter((e) => e.count_links != null || uploaded-- <= 0);
+}
+
 // El dia de la semana se queda puesto aunque la serie pare. Si sus capitulos pendientes llevan fecha, el
 // siguiente tiene que tocar ya (el sitio va a veces un dia por detras de Asia) o llevar menos de dos semanas de retraso.
 async function reallyDue(plans, now) {
   if (!plans.length) return [];
-  const found = await api("query {" + plans.map((p, i) =>
-    ` t${i}: paginationEpisode(page: 1, limit: 100, sort: NUMBER_ASC, filter: { serie_id: ${JSON.stringify(p.serieId)}, season_number: ${Number(p.season)} }) { items { slug season_number episode_number air_date count_links } }`).join("") + " }", undefined, NEWS_WAIT);
+  const chapters = (key, filter) => ` ${key}: paginationEpisode(page: 1, limit: 100, sort: NUMBER_ASC, filter: { ${filter} }) { pageInfo { hasNextPage } items { season_number episode_number air_date count_links } }`;
+  const found = await api("query {" + plans.map((p, i) => {
+    const serie = `serie_id: ${JSON.stringify(p.serieId)}`;
+    // El total es de toda la serie: con varias temporadas hacen falta tambien las otras.
+    return chapters("t" + i, `${serie}, season_number: ${Number(p.season)}`) + (p.several ? chapters("a" + i, serie) : "");
+  }).join("") + " }", undefined, NEWS_WAIT);
   const [from, to] = [dateKey(addDays(now, -14)), dateKey(addDays(now, 1))];
-  return plans.filter((_, i) => {
-    const dates = (found["t" + i]?.items || []).filter((e) => !e.count_links).map((e) => episodeOf(e).airDate).filter(Boolean).sort();
+  return plans.filter((p, i) => {
+    const dates = pendingOf(p, found["t" + i], p.several ? found["a" + i] || null : undefined).map((e) => episodeOf(e).airDate).filter(Boolean).sort();
     return !dates.length || (dates[0] >= from && dates[0] <= to);
   });
 }
@@ -1953,8 +2066,8 @@ const allowed = (items, unlocked) => (unlocked === true ? items : items.filter((
 const allowedRows = (rows, unlocked) => withItems(topTen(rows.map((row) => ({ ...row, items: allowed(row.items, unlocked) }))));
 
 const fullRows = async (tab, unlocked) => {
-  const [shelf, rows] = await Promise.all([tab === "inicio" ? shelfRow() : [], fullPage(tab)]);
-  return allowedRows([...shelf, ...rows], unlocked);
+  const [{ going, finished }, rows] = await Promise.all([tab === "inicio" ? shelves() : NO_SHELVES, fullPage(tab)]);
+  return allowedRows([...going, ...rows, ...finished], unlocked);
 };
 const followsFocus = (device, caps) => device === "tv" && Boolean(caps?.includes("immersive") && caps.includes("focusDetails"));
 // Una TV sin detalle de foco conserva las filas de Kino.
@@ -2074,6 +2187,8 @@ async function answerEvent({ name, arg, value, state, device, caps, adultsUnlock
     const { key, go } = JSON.parse(arg);
     return { state: { opened: key }, go };
   }
+  if (name === "mantener") return holdMenu(JSON.parse(arg));
+  if (name === "olvidar" || name === "finalizar") return changeShelf(name, JSON.parse(arg), { tv: followsFocus(device, caps), unlocked: adultsUnlocked });
   if (name === "dia") return { state: { day: Number(arg) } };
   if (name === "ajuste") return tuneCalendar(arg, value, state);
   if (FILTER_EVENTS.includes(name) || (name === "retry" && state.filter)) {
@@ -2176,14 +2291,55 @@ async function seasonEpisodes(serieId, season) {
   for (let page = 1; page <= 20; page++) {
     const { eps } = await api(`query($id: ID!, $season: Int!, $page: Int!) {
       eps: paginationEpisode(page: $page, limit: 100, sort: NUMBER_ASC, filter: { serie_id: $id, season_number: $season }) {
-        pageInfo { hasNextPage } items { slug season_number episode_number still_path air_date overview count_links }
+        pageInfo { hasNextPage } items { _id slug season_number episode_number still_path air_date overview count_links }
       }
     }`, { id: serieId, season, page });
     list.push(...eps.items);
     if (!eps.pageInfo.hasNextPage) break;
   }
-  // El sitio lista tambien los capitulos anunciados que aun no tienen video.
-  return list.filter((e) => e.count_links).map(episodeOf);
+  return list;
+}
+
+// El sitio lista tambien los capitulos anunciados que aun no tienen video. `count_links` dice cuantos enlaces
+// hay, pero en temporadas enteras llega en null aunque tengan video: el total de la serie si los cuenta.
+async function withVideo(serie, list) {
+  const counted = list.filter((e) => e.count_links);
+  const unknown = list.filter((e) => e.count_links == null);
+  const missing = (serie.number_of_episodes_online || 0) - counted.length;
+  if (missing <= 0) return counted;
+  return [...counted, ...(unknown.length <= missing ? unknown : await findUploaded(serie._id, unknown, missing))];
+}
+
+// Cuales de los capitulos sin contar tienen video. La API solo deja mirar los enlaces de 15 capitulos por minuto:
+// como se suben en orden, en cada temporada se busca el ultimo partiendo por la mitad, y se recuerda.
+const UPLOADED_TTL = 7 * 24 * 60 * 60 * 1000;
+async function findUploaded(serieId, unknown, missing) {
+  const key = "sin-contar:" + serieId;
+  const state = `${missing}/${unknown.length}`;
+  const kept = JSON.parse(kino.storage.get(key) || "null");
+  if (kept?.state === state) return unknown.filter((e) => kept.ids.includes(e._id));
+  const seasons = [...new Set(unknown.map((e) => e.season_number))].map((n) => {
+    const list = unknown.filter((e) => e.season_number === n);
+    // Los `from` primeros tienen video; desde `to` no lo tienen.
+    return { list, from: 0, to: list.length };
+  });
+  const uploaded = () => seasons.flatMap(({ list, from }) => list.slice(0, from));
+  try {
+    for (let open = seasons; open.length; open = seasons.filter((s) => s.from < s.to)) {
+      const middle = ({ from, to }) => (from + to) >> 1;
+      const links = await api("query {" + open.map((s, i) =>
+        ` e${i}: getEpisodeLinks(id: ${JSON.stringify(s.list[middle(s)]._id)}) { links_online { server } }`).join("") + " }", undefined, 4000);
+      open.forEach((s, i) => {
+        if (links["e" + i]?.links_online?.length) s.from = middle(s) + 1;
+        else s.to = middle(s);
+      });
+    }
+    kino.storage.set(key, JSON.stringify({ state, ids: uploaded().map((e) => e._id) }), { ttlMs: UPLOADED_TTL });
+  } catch (e) {
+    // Se queda con los que ya se sabe que tienen video.
+    log("capitulos sin contar:", e.code || "", e.message);
+  }
+  return uploaded();
 }
 
 export const episodes = guarded(async (ref) => {
@@ -2194,7 +2350,8 @@ export const episodes = guarded(async (ref) => {
   for (const key of [ref, slug]) looked.set(key, itemOf(serie));
   const seasons = [...new Set((serie.seasons || []).map((x) => x.season_number))];
   const lists = await Promise.all((seasons.length ? seasons : [1]).map((n) => seasonEpisodes(serie._id, n)));
-  const chapters = lists.flat().sort((a, b) => a.season - b.season || a.number - b.number);
+  const all = lists.flat().sort((a, b) => a.season_number - b.season_number || a.episode_number - b.episode_number);
+  const chapters = (await withVideo(serie, all)).map(episodeOf).sort((a, b) => a.season - b.season || a.number - b.number);
   if (!chapters.length) throw failure(isSoon(itemOf(serie)) ? "soonSeries" : "noChapters", "serie sin capitulos: " + slug);
   for (const name of new Set(chapters.map((e) => serieOf(e.ref)))) rememberSerie(name, ref);
   const { runtimeMinutes, ...info } = infoOf(serie);
